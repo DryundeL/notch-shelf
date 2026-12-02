@@ -71,3 +71,67 @@ final class MenuIndexTests: XCTestCase {
         XCTAssertFalse(MenuIndex(schemaVersion: 2, owners: []).isValid)
     }
 }
+
+final class MenuSearchRankingTests: XCTestCase {
+    private let now = Date(timeIntervalSince1970: 1_000_000_000)
+
+    private func entry(_ path: [String], enabled: Bool = true) -> MenuIndexEntry {
+        MenuIndexEntry(path: path, positions: Array(0..<path.count), enabled: enabled, checked: false)
+    }
+
+    private func index(_ entries: [MenuIndexEntry], bundleID: String = "a.app",
+                       executed: [String: Date] = [:]) -> MenuIndex {
+        let owner = MenuIndexOwner(bundleID: bundleID,
+                                   item: MenuItemIdentity(axIdentifier: nil, position: 0, ownerItemCount: 1),
+                                   entries: entries, observedAt: now, lastExecutedAt: executed)
+        return MenuIndex(schemaVersion: MenuIndex.schemaVersion, owners: [owner])
+    }
+
+    private func rank(_ query: String, _ index: MenuIndex, names: [String: String] = ["a.app": "App"]) -> [MenuSearchResult] {
+        MenuSearchRanking.rank(query, in: index, appNames: names, now: now)
+    }
+
+    func testSubsequenceMatchesAcrossPath() {
+        let idx = index([entry(["Disconnect"]), entry(["Other"])], bundleID: "ts.app")
+        let result = rank("tsdisc", idx, names: ["ts.app": "Tailscale"])
+        XCTAssertEqual(result.map(\.entry.path), [["Disconnect"]])
+    }
+
+    func testLeafMatchBeatsPathMatch() {
+        let idx = index([entry(["Pause options", "Resume"]), entry(["Pause"])])
+        let result = rank("pause", idx)
+        XCTAssertEqual(result.first?.entry.path, ["Pause"])
+        XCTAssertEqual(result.count, 2)
+    }
+
+    func testRecentExecutionBoosts() {
+        let a = entry(["Tools", "Run"]), b = entry(["Tools", "Rum"])
+        let key = b.path.joined(separator: "\u{1F}")
+        let idx = index([a, b], executed: [key: now.addingTimeInterval(-86_400)])
+        let result = rank("tools", idx)
+        XCTAssertEqual(result.first?.entry.path, b.path)
+    }
+
+    func testDisabledRankBelowEnabled() {
+        let idx = index([entry(["Pause"], enabled: false), entry(["Pause options", "Resume x"])])
+        let result = rank("pause", idx)
+        XCTAssertEqual(result.map(\.entry.enabled), [true, false])
+    }
+
+    func testBlankAndHugeQueries() {
+        let idx = index((0..<128).map { entry(["Menu", "aaaa item \($0)"]) }, bundleID: "a.app")
+        let many = MenuIndex(schemaVersion: 1, owners: (0..<64).map { i in
+            MenuIndexOwner(bundleID: "app\(i).x", item: MenuItemIdentity(axIdentifier: nil, position: i, ownerItemCount: 64),
+                           entries: idx.owners[0].entries, observedAt: now, lastExecutedAt: [:])
+        })
+        XCTAssertEqual(rank("", many), [])
+        XCTAssertEqual(rank("   ", many), [])
+        let result = rank(String(repeating: "a", count: 10_000), many)
+        XCTAssertLessThanOrEqual(result.count, MenuSearchRanking.maxResults)
+    }
+
+    func testCaseAndDiacriticsInsensitive() {
+        let idx = index([entry(["елка"])])
+        XCTAssertEqual(rank("ЁЛКА", idx).count, 1)
+    }
+}
