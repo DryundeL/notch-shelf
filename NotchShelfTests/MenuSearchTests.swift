@@ -1158,3 +1158,96 @@ final class MenuSearchControllerExecutionTests: XCTestCase {
         XCTAssertTrue(env.triggers.isEmpty)
     }
 }
+
+@MainActor
+final class MenuSearchViewTests: XCTestCase {
+    private func result(_ path: [String], bundleID: String = "a.app", enabled: Bool = true, checked: Bool = false) -> MenuSearchResult {
+        MenuSearchResult(bundleID: bundleID, item: MenuItemIdentity(axIdentifier: nil, position: 0, ownerItemCount: 1),
+                         entry: MenuIndexEntry(path: path, positions: Array(0..<path.count), enabled: enabled, checked: checked,
+                                               duplicatedTitle: Array(repeating: false, count: path.count)),
+                         score: 0)
+    }
+
+    private func makeView(_ results: [MenuSearchResult]) -> MenuSearchView {
+        let view = MenuSearchView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        view.show(results: results, unindexed: [], appNames: ["a.app": "App"])
+        return view
+    }
+
+    func testInitialSelectionIsFirstRow() {
+        XCTAssertEqual(makeView([result(["One"]), result(["Two"])]).selectedIndex, 0)
+    }
+
+    func testArrowAndEnterExecuteSelected() {
+        let results = [result(["One"]), result(["Two"]), result(["Three"])]
+        let view = makeView(results)
+        var executed: [MenuSearchResult] = []
+        view.onExecute = { executed.append($0) }
+        XCTAssertTrue(view.handleKey(MenuSearchView.KeyCode.down))
+        XCTAssertTrue(view.handleKey(MenuSearchView.KeyCode.down))
+        XCTAssertEqual(view.selectedIndex, 2)
+        // Clamped at the last row.
+        XCTAssertTrue(view.handleKey(MenuSearchView.KeyCode.down))
+        XCTAssertEqual(view.selectedIndex, 2)
+        XCTAssertTrue(view.handleKey(MenuSearchView.KeyCode.enter))
+        XCTAssertEqual(executed, [results[2]])
+    }
+
+    func testDisabledRowNotExecuted() {
+        let view = makeView([result(["Off"], enabled: false)])
+        var executed = 0
+        view.onExecute = { _ in executed += 1 }
+        _ = view.handleKey(MenuSearchView.KeyCode.enter)
+        XCTAssertEqual(executed, 0)
+    }
+
+    func testEscapeCancels() {
+        let view = makeView([result(["One"])])
+        var cancelled = 0
+        var executed = 0
+        view.onCancel = { cancelled += 1 }
+        view.onExecute = { _ in executed += 1 }
+        XCTAssertTrue(view.handleKey(MenuSearchView.KeyCode.escape))
+        XCTAssertEqual(cancelled, 1)
+        XCTAssertEqual(executed, 0)
+    }
+
+    func testNewResultsResetSelection() {
+        let view = makeView([result(["One"]), result(["Two"])])
+        _ = view.handleKey(MenuSearchView.KeyCode.down)
+        view.show(results: [result(["Three"])], unindexed: [], appNames: [:])
+        XCTAssertEqual(view.selectedIndex, 0)
+    }
+
+    func testRowTextFormatting() {
+        let names = ["a.app": "Tailscale"]
+        XCTAssertEqual(MenuSearchView.rowText(result(["Exit Node", "None"]), appNames: names), "Tailscale › Exit Node › None")
+        XCTAssertEqual(MenuSearchView.rowText(result(["Connected"], checked: true), appNames: names), "✓ Tailscale › Connected")
+        // Unknown name falls back to the bundle ID.
+        XCTAssertEqual(MenuSearchView.rowText(result(["Quit"], bundleID: "b.app"), appNames: names), "b.app › Quit")
+    }
+
+    func testRowsAreAccessibilityElementsLabelledWithRowText() {
+        let view = makeView([result(["One"]), result(["Two"], enabled: false)])
+        let labels = view.resultAccessibilityLabels
+        XCTAssertEqual(labels, ["App › One", "App › Two"])
+    }
+}
+
+final class SearchShelfGeometryTests: XCTestCase {
+    func testSearchBodyReplacesIconGridAndIsClampedToScreen() throws {
+        let screen = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let cutout = CGRect(x: 666, y: 950, width: 180, height: 32)
+        let search = try XCTUnwrap(NotchShelfGeometry.layout(screen: screen, cutout: cutout, itemCount: 2,
+                                                             bodySize: CGSize(width: 460, height: 320)))
+        XCTAssertEqual(search.body.width, 460)
+        XCTAssertEqual(search.body.height, 320)
+        XCTAssertEqual(search.expanded.midX, cutout.midX, accuracy: 0.5)
+
+        let small = CGRect(x: 0, y: 0, width: 300, height: 200)
+        let clamped = try XCTUnwrap(NotchShelfGeometry.layout(screen: small, cutout: nil, itemCount: 0,
+                                                              bodySize: CGSize(width: 460, height: 320)))
+        XCTAssertLessThanOrEqual(clamped.expanded.width, small.width)
+        XCTAssertLessThanOrEqual(clamped.expanded.height, small.height)
+    }
+}
