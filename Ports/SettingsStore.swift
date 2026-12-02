@@ -1,5 +1,16 @@
 import Foundation
 
+/// Carbon-compatible modifier bits (cmdKey/shiftKey/optionKey/controlKey) kept as raw values so Ports stays Foundation-only.
+struct HotKey: Codable, Equatable, Sendable {
+    static let allowedModifierMask: UInt32 = 0x0100 | 0x0200 | 0x0800 | 0x1000
+    var keyCode: UInt32
+    var carbonModifiers: UInt32
+
+    var isValid: Bool {
+        keyCode <= 0x7F && carbonModifiers != 0 && carbonModifiers & ~Self.allowedModifierMask == 0
+    }
+}
+
 struct ShelfSettings: Codable, Equatable, Sendable {
     enum FallbackMode: String, Codable, Sendable { case ownPanel }
     enum DisplayMode: String, Codable, Sendable { case automatic, floating, notch, minimal }
@@ -8,6 +19,11 @@ struct ShelfSettings: Codable, Equatable, Sendable {
     var menuBarSectionEnabled = false
     var menuBarSectionBundleIDs: [String] = []
     var perDisplayModes: [String: DisplayMode] = [:]
+    var menuSearchEnabled = true
+    // keyCode 49 = kVK_Space; 0x1000 | 0x0800 = controlKey | optionKey.
+    var menuSearchHotKey = HotKey(keyCode: 49, carbonModifiers: 0x1000 | 0x0800)
+    var menuIndexPersistenceEnabled = true
+    var menuIndexExcludedBundleIDs: [String] = []
     let schemaVersion: Int
     var launchAtLogin: Bool
     var animationsEnabled: Bool
@@ -21,10 +37,11 @@ struct ShelfSettings: Codable, Equatable, Sendable {
         fallbackMode: .ownPanel, defaultDisplayMode: .automatic)
 
     var isValid: Bool {
-        [hiddenBundleIDs, menuBarSectionBundleIDs].allSatisfy { ids in
+        [hiddenBundleIDs, menuBarSectionBundleIDs, menuIndexExcludedBundleIDs].allSatisfy { ids in
             ids.count <= 128 && Set(ids).count == ids.count &&
             ids.allSatisfy { !$0.isEmpty && $0.utf8.count <= 255 && $0.unicodeScalars.allSatisfy { CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_").contains($0) } }
         } &&
+        menuSearchHotKey.isValid &&
         perDisplayModes.count <= 64 && perDisplayModes.keys.allSatisfy { !$0.isEmpty && $0.utf8.count <= 128 } &&
         schemaVersion == 1 && (1...1000).contains(animationDurationMs) && (1...5000).contains(dismissDelayMs)
     }
@@ -45,6 +62,7 @@ extension ShelfSettings {
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, launchAtLogin, animationsEnabled, animationDurationMs, dismissDelayMs, menuBarSectionEnabled
         case fallbackMode, defaultDisplayMode, perDisplayModes, hiddenBundleIDs, menuBarSectionBundleIDs
+        case menuSearchEnabled, menuSearchHotKey, menuIndexPersistenceEnabled, menuIndexExcludedBundleIDs
     }
 
     init(from decoder: any Decoder) throws {
@@ -60,6 +78,11 @@ extension ShelfSettings {
         menuBarSectionEnabled = try values.decodeIfPresent(Bool.self, forKey: .menuBarSectionEnabled) ?? false
         menuBarSectionBundleIDs = try values.decodeIfPresent([String].self, forKey: .menuBarSectionBundleIDs) ?? []
         perDisplayModes = try values.decodeIfPresent([String: DisplayMode].self, forKey: .perDisplayModes) ?? [:]
+        let searchDefaults = ShelfSettings.defaults
+        menuSearchEnabled = try values.decodeIfPresent(Bool.self, forKey: .menuSearchEnabled) ?? searchDefaults.menuSearchEnabled
+        menuSearchHotKey = try values.decodeIfPresent(HotKey.self, forKey: .menuSearchHotKey) ?? searchDefaults.menuSearchHotKey
+        menuIndexPersistenceEnabled = try values.decodeIfPresent(Bool.self, forKey: .menuIndexPersistenceEnabled) ?? searchDefaults.menuIndexPersistenceEnabled
+        menuIndexExcludedBundleIDs = try values.decodeIfPresent([String].self, forKey: .menuIndexExcludedBundleIDs) ?? []
     }
 }
 

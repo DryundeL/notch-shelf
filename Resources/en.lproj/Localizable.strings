@@ -141,3 +141,11 @@
 "macOS не разрешила отправку событий. Проверьте доступ Accessibility." = "macOS did not allow sending events. Check Accessibility access.";
 "Значок оказался за вырезом или вне строки меню; клик не отправлен." = "The icon is behind the notch or outside the menu bar; the click was not sent.";
 "Не удалось создать событие клика." = "Could not create the click event.";
+"Поиск по меню" = "Menu search";
+"Сочетание клавиш" = "Hot key";
+"Нажмите сочетание… (Esc — отмена)" = "Press a shortcut… (Esc to cancel)";
+"Записать сочетание" = "Record shortcut";
+"Сохранять индекс между запусками" = "Keep the index between launches";
+"Очистить индекс" = "Clear index";
+"Список приложений появится после сканирования значков." = "The app list appears after scanning menu bar icons.";
+"Исключить из индекса:" = "Exclude from index:";

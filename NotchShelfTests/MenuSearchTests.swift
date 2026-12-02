@@ -383,3 +383,53 @@ final class MenuPathMatchingTests: XCTestCase {
                                              children: [node("Op\u{0007}en")]), .descend(index: 0))
     }
 }
+
+final class MenuSearchSettingsTests: XCTestCase {
+    func testOldSettingsDecodeWithSearchDefaults() throws {
+        let json = """
+        {"schemaVersion":1,"launchAtLogin":false,"animationsEnabled":true,"animationDurationMs":160,\
+        "dismissDelayMs":700,"fallbackMode":"ownPanel","defaultDisplayMode":"automatic"}
+        """
+        let settings = try JSONDecoder().decode(ShelfSettings.self, from: Data(json.utf8))
+        XCTAssertTrue(settings.menuSearchEnabled)
+        XCTAssertEqual(settings.menuSearchHotKey, HotKey(keyCode: 49, carbonModifiers: 0x1000 | 0x0800))
+        XCTAssertTrue(settings.menuIndexPersistenceEnabled)
+        XCTAssertEqual(settings.menuIndexExcludedBundleIDs, [])
+        XCTAssertTrue(settings.isValid)
+    }
+
+    func testSearchSettingsRoundTrip() throws {
+        var settings = ShelfSettings.defaults
+        settings.menuSearchEnabled = false
+        settings.menuSearchHotKey = HotKey(keyCode: 0, carbonModifiers: 0x0100 | 0x0200)
+        settings.menuIndexPersistenceEnabled = false
+        settings.menuIndexExcludedBundleIDs = ["com.example.app"]
+        let decoded = try JSONDecoder().decode(ShelfSettings.self, from: JSONEncoder().encode(settings))
+        XCTAssertEqual(decoded, settings)
+    }
+
+    func testInvalidExcludedBundleIDRejected() {
+        for bad in ["", "bad id", "a/b", String(repeating: "a", count: 256)] {
+            var settings = ShelfSettings.defaults
+            settings.menuIndexExcludedBundleIDs = [bad]
+            XCTAssertFalse(settings.isValid, bad)
+        }
+        var duplicates = ShelfSettings.defaults
+        duplicates.menuIndexExcludedBundleIDs = ["a.b", "a.b"]
+        XCTAssertFalse(duplicates.isValid)
+    }
+
+    func testHotKeyWithoutModifiersRejected() {
+        var settings = ShelfSettings.defaults
+        settings.menuSearchHotKey = HotKey(keyCode: 49, carbonModifiers: 0)
+        XCTAssertFalse(settings.isValid)
+    }
+
+    func testHotKeyWithUnsupportedModifierOrKeyCodeRejected() {
+        var settings = ShelfSettings.defaults
+        settings.menuSearchHotKey = HotKey(keyCode: 49, carbonModifiers: 0x1000 | 0x0001)
+        XCTAssertFalse(settings.isValid)
+        settings.menuSearchHotKey = HotKey(keyCode: 0x80, carbonModifiers: 0x1000)
+        XCTAssertFalse(settings.isValid)
+    }
+}
