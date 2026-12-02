@@ -30,6 +30,9 @@ struct MenuIndex: Codable, Equatable, Sendable {
     static let maxEntries = 128
     static let maxDepth = 6
     static let pidPrefix = "pid:"
+    static let maxPathElementLength = 128
+    /// `maxDepth` elements of up to `maxPathElementLength` characters plus separators.
+    static let maxExecutionKeyLength = 6 * 129
 
     var schemaVersion: Int
     var owners: [MenuIndexOwner]
@@ -46,10 +49,15 @@ struct MenuIndex: Codable, Equatable, Sendable {
             !owner.bundleID.isEmpty && owner.bundleID.utf8.count <= 255 &&
             owner.bundleID.unicodeScalars.allSatisfy { Self.bundleIDChars.contains($0) } &&
             (owner.item.axIdentifier?.utf8.count ?? 0) <= 128 &&
+            owner.item.position >= 0 && owner.item.ownerItemCount >= 1 &&
             owner.entries.count <= Self.maxEntries &&
             owner.entries.allSatisfy { entry in
-                !entry.path.isEmpty && entry.path.count <= Self.maxDepth && entry.positions.count == entry.path.count
-            }
+                !entry.path.isEmpty && entry.path.count <= Self.maxDepth && entry.positions.count == entry.path.count &&
+                entry.path.allSatisfy { !$0.isEmpty && $0.count <= Self.maxPathElementLength } &&
+                entry.positions.allSatisfy { $0 >= 0 }
+            } &&
+            owner.lastExecutedAt.count <= Self.maxEntries &&
+            owner.lastExecutedAt.keys.allSatisfy { $0.count <= Self.maxExecutionKeyLength }
         }
     }
 

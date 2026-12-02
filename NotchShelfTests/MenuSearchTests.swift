@@ -70,6 +70,160 @@ final class MenuIndexTests: XCTestCase {
         XCTAssertFalse(index([owner("pid:42")]).isValid)
         XCTAssertFalse(MenuIndex(schemaVersion: 2, owners: []).isValid)
     }
+
+    func testValidityRejectsPathElementLimits() {
+        XCTAssertTrue(index([owner("a.app", entries: [entry([String(repeating: "a", count: 128)])])]).isValid)
+        XCTAssertFalse(index([owner("a.app", entries: [entry([String(repeating: "a", count: 129)])])]).isValid)
+        XCTAssertFalse(index([owner("a.app", entries: [entry(["File", ""])])]).isValid)
+    }
+
+    func testValidityRejectsNegativeNumbers() {
+        let negative = MenuIndexEntry(path: ["A", "B"], positions: [0, -1], enabled: true, checked: false)
+        XCTAssertFalse(index([owner("a.app", entries: [negative])]).isValid)
+
+        var badPosition = owner("a.app")
+        badPosition.item.position = -1
+        XCTAssertFalse(index([badPosition]).isValid)
+
+        var zeroCount = owner("a.app")
+        zeroCount.item.ownerItemCount = 0
+        XCTAssertFalse(index([zeroCount]).isValid)
+    }
+
+    func testValidityLimitsLastExecutedAt() {
+        var ok = owner("a.app")
+        ok.lastExecutedAt = Dictionary(uniqueKeysWithValues: (0..<128).map { ("k\($0)", Date(timeIntervalSince1970: 0)) })
+        XCTAssertTrue(index([ok]).isValid)
+
+        var tooMany = ok
+        tooMany.lastExecutedAt["extra"] = Date(timeIntervalSince1970: 0)
+        XCTAssertFalse(index([tooMany]).isValid)
+
+        var longKey = owner("a.app")
+        longKey.lastExecutedAt = [String(repeating: "k", count: 6 * 129 + 1): Date(timeIntervalSince1970: 0)]
+        XCTAssertFalse(index([longKey]).isValid)
+    }
+}
+
+final class FileMenuIndexStoreTests: XCTestCase {
+    private var directory: URL!
+    private var store: FileMenuIndexStore!
+    private var fileURL: URL { directory.appendingPathComponent("menu-index.json") }
+
+    override func setUpWithError() throws {
+        directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FileMenuIndexStoreTests-\(UUID().uuidString)", isDirectory: true)
+        store = FileMenuIndexStore(directory: directory)
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    private func entry() -> MenuIndexEntry {
+        MenuIndexEntry(path: ["File", "Open"], positions: [0, 1], enabled: true, checked: false)
+    }
+
+    private func owner(entries: [MenuIndexEntry]? = nil) -> MenuIndexOwner {
+        MenuIndexOwner(bundleID: "a.app", item: MenuItemIdentity(axIdentifier: "x", position: 0, ownerItemCount: 1),
+                       entries: entries ?? [entry()], observedAt: Date(timeIntervalSince1970: 1_000),
+                       lastExecutedAt: [MenuIndexOwner.executionKey(["File", "Open"]): Date(timeIntervalSince1970: 2_000)])
+    }
+
+    private func sample() -> MenuIndex { MenuIndex(schemaVersion: MenuIndex.schemaVersion, owners: [owner()]) }
+
+    private func seed(_ data: Data, mode: Int = 0o600) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        XCTAssertTrue(FileManager.default.createFile(atPath: fileURL.path, contents: data,
+                                                     attributes: [.posixPermissions: mode]))
+    }
+
+    private func assertThrows(_ expected: MenuIndexStoreError, _ body: () throws -> Void,
+                              file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertThrowsError(try body(), file: file, line: line) {
+            XCTAssertEqual($0 as? MenuIndexStoreError, expected, file: file, line: line)
+        }
+    }
+
+    func testRoundTripAndPermissions() throws {
+        try store.save(sample())
+        XCTAssertEqual(try store.load(), sample())
+        let file = try FileManager.default.attributesOfItem(atPath: fileURL.path)
+        XCTAssertEqual((file[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        let dir = try FileManager.default.attributesOfItem(atPath: directory.path)
+        XCTAssertEqual((dir[.posixPermissions] as? NSNumber)?.intValue, 0o700)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), ["menu-index.json"])
+    }
+
+    func testSaveOverwritesExisting() throws {
+        try store.save(sample())
+        try store.save(.empty)
+        XCTAssertEqual(try store.load(), .empty)
+    }
+
+    func testMissingFileLoadsEmpty() throws {
+        XCTAssertEqual(try store.load(), .empty)
+    }
+
+    func testCorruptFileIsNotOverwritten() throws {
+        let garbage = Data("not json {".utf8)
+        try seed(garbage)
+        assertThrows(.unreadable) { _ = try store.load() }
+        XCTAssertEqual(try Data(contentsOf: fileURL), garbage)
+    }
+
+    func testFutureSchemaIsRefused() throws {
+        try seed(Data(#"{"schemaVersion":2,"owners":[],"extra":"x"}"#.utf8))
+        assertThrows(.unsupportedVersion) { _ = try store.load() }
+    }
+
+    func testDecodedButInvalidIndexIsUnreadable() throws {
+        let bad = MenuIndex(schemaVersion: 1, owners: [owner(entries: [MenuIndexEntry(
+            path: ["A"], positions: [-1], enabled: true, checked: false)])])
+        try seed(try JSONEncoder().encode(bad))
+        assertThrows(.unreadable) { _ = try store.load() }
+    }
+
+    func testOversizedFileIsUnreadable() throws {
+        try seed(Data(count: 8 * 1024 * 1024 + 1))
+        assertThrows(.unreadable) { _ = try store.load() }
+    }
+
+    func testWorldReadableFileIsRefused() throws {
+        try store.save(sample())
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: fileURL.path)
+        assertThrows(.insecurePermissions) { _ = try store.load() }
+    }
+
+    func testSymlinkIsRefused() throws {
+        try store.save(sample())
+        let target = directory.appendingPathComponent("target.json")
+        try FileManager.default.moveItem(at: fileURL, to: target)
+        try FileManager.default.createSymbolicLink(at: fileURL, withDestinationURL: target)
+        assertThrows(.insecurePermissions) { _ = try store.load() }
+    }
+
+    func testSaveRejectsInvalidIndex() throws {
+        let invalid = MenuIndex(schemaVersion: 1, owners: [owner(entries: Array(repeating: entry(), count: 129))])
+        assertThrows(.writeFailed) { try store.save(invalid) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
+    }
+
+    func testSaveRefusesToOverwriteFutureSchemaFile() throws {
+        let future = Data(#"{"schemaVersion":2,"owners":[]}"#.utf8)
+        try seed(future)
+        assertThrows(.unsupportedVersion) { try store.save(sample()) }
+        XCTAssertEqual(try Data(contentsOf: fileURL), future)
+    }
+
+    func testDeleteIsIdempotent() throws {
+        try store.delete()
+        try store.save(sample())
+        try store.delete()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
+        try store.delete()
+    }
 }
 
 final class MenuSearchRankingTests: XCTestCase {
