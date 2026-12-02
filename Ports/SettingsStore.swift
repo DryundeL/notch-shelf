@@ -7,7 +7,8 @@ struct HotKey: Codable, Equatable, Sendable {
     var carbonModifiers: UInt32
 
     var isValid: Bool {
-        keyCode <= 0x7F && carbonModifiers != 0 && carbonModifiers & ~Self.allowedModifierMask == 0
+        keyCode <= 0x7F && carbonModifiers & ~Self.allowedModifierMask == 0 &&
+            carbonModifiers & (0x0100 | 0x0800 | 0x1000) != 0 // shift alone would capture typing system-wide
     }
 }
 

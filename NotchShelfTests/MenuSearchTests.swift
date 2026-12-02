@@ -432,4 +432,12 @@ final class MenuSearchSettingsTests: XCTestCase {
         settings.menuSearchHotKey = HotKey(keyCode: 0x80, carbonModifiers: 0x1000)
         XCTAssertFalse(settings.isValid)
     }
+
+    func testShiftOnlyHotKeyRejected() {
+        var settings = ShelfSettings.defaults
+        settings.menuSearchHotKey = HotKey(keyCode: 0, carbonModifiers: 0x0200)
+        XCTAssertFalse(settings.isValid)
+        settings.menuSearchHotKey = HotKey(keyCode: 0, carbonModifiers: 0x0200 | 0x0100)
+        XCTAssertTrue(settings.isValid)
+    }
 }

@@ -407,6 +407,7 @@ struct SettingsView: View {
 
     @State private var recordingHotKey = false
     @State private var hotKeyMonitor: Any?
+    @State private var recordingWindow: NSWindow?
 
     private var menuSearchSection: some View {
         Section(L("Поиск по меню")) {
@@ -443,7 +444,10 @@ struct SettingsView: View {
     private func startRecording() {
         stopRecording()
         recordingHotKey = true
+        let window = NSApp.keyWindow
+        recordingWindow = window
         hotKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard let window, event.window === window else { return event }
             if event.keyCode == 53 { stopRecording(); return nil }
             let modifiers = HotKeyFormatter.carbonModifiers(from: event.modifierFlags)
             guard modifiers != 0 else { return nil }
@@ -457,6 +461,7 @@ struct SettingsView: View {
     private func stopRecording() {
         if let hotKeyMonitor { NSEvent.removeMonitor(hotKeyMonitor) }
         hotKeyMonitor = nil
+        recordingWindow = nil
         recordingHotKey = false
     }
 
@@ -577,6 +582,12 @@ struct SettingsView: View {
         }
         .onAppear { model.refreshLoginItem() }
         .onDisappear { stopRecording() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { note in
+            if recordingHotKey, note.object as? NSWindow === recordingWindow { stopRecording() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
+            if recordingHotKey, note.object as? NSWindow === recordingWindow { stopRecording() }
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             model.refreshLoginItem()
             if model.inventoryState == .permissionRequired && AXIsProcessTrusted() { refreshInventory?() }
