@@ -10,7 +10,7 @@ final class ShelfPanelController: NSObject, NSWindowDelegate {
     private let applicationNotifications: NotificationCenter
     private let workspaceNotifications: NotificationCenter
     private(set) var isHoverSuspended = false
-    private var panel: NSPanel?
+    private var panel: ShelfPanel?
     private var state = ShelfState()
     private var transitionID = UUID()
     private var expandedHoverFrame: CGRect?
@@ -33,6 +33,12 @@ final class ShelfPanelController: NSObject, NSWindowDelegate {
     private var contextMenuActive = false
     private var pendingContextMenu: (entries: [MenuBarScanner.MenuEntry], id: UUID, perform: (UUID) -> Void)?
     private var activationTimeout: Task<Void, Never>?
+    /// Search mode: the panel accepts key status, hover-close is off, Esc/click outside/losing key close it.
+    private(set) var isSearching = false
+    private weak var searchView: MenuSearchView?
+    /// The app that was frontmost when search started; refocused when search is dismissed explicitly.
+    private var focusToRestore: NSRunningApplication?
+    private static let searchBodySize = CGSize(width: 460, height: 320)
 
     func cancelContextMenuRequest(_ message: String) {
         pendingContextMenu = nil
@@ -88,7 +94,8 @@ final class ShelfPanelController: NSObject, NSWindowDelegate {
             view.toolTip = L("Notch Shelf — наведите для открытия")
             view.setAccessibilityLabel(L("Открыть Notch Shelf"))
             view.onEnter = { [weak self] in
-                guard let self, !self.isHoverSuspended, let settings = self.hoverSettings?(), !self.items.isEmpty else { return }
+                guard let self, !self.isHoverSuspended, !self.isSearching, let settings = self.hoverSettings?(),
+                      !self.items.isEmpty else { return }
                 self.hoverCloseTask?.cancel()
                 let sameScreen = self.panel?.isVisible == true && self.panel?.screen == screen
                 if sameScreen && self.state.phase != .closing { return }
@@ -135,7 +142,7 @@ final class ShelfPanelController: NSObject, NSWindowDelegate {
     }
 
     private func updateItemButtons() {
-        itemsScroll?.isHidden = items.isEmpty
+        itemsScroll?.isHidden = items.isEmpty || isSearching
         guard let document = itemsDocument else { return }
         document.subviews.forEach { $0.removeFromSuperview() }
         let width = max(44, itemsScroll?.contentSize.width ?? 388)
@@ -268,15 +275,19 @@ final class ShelfPanelController: NSObject, NSWindowDelegate {
     private func present(on screen: DisplaySnapshot, sourceX: CGFloat, anchor: NSStatusBarButton?, settings: ShelfSettings, hover: Bool) {
         guard !isHoverSuspended else { return }
         let mode = DisplayProfilePolicy.mode(for: screen, among: displays.snapshots, settings: settings)
-        if mode == .minimal { if !hover { onSettings?() }; return }
-        guard let nativeScreen = NSScreen.screens.first(where: { ScreenDisplayProvider.runtimeID(of: $0) == screen.runtimeID }) else { return }
+        // The hot key is an explicit request: search opens even where the shelf itself is off.
+        if mode == .minimal && !isSearching { if !hover { onSettings?() }; return }
+        guard let nativeScreen = NSScreen.screens.first(where: { ScreenDisplayProvider.runtimeID(of: $0) == screen.runtimeID }) else {
+            endSearchMode(); return
+        }
         let cutout: CGRect?
         if screen.hasNotch, let left = nativeScreen.auxiliaryTopLeftArea?.maxX, let right = nativeScreen.auxiliaryTopRightArea?.minX {
             cutout = CGRect(x: left, y: screen.frame.maxY - nativeScreen.safeAreaInsets.top,
                             width: right - left, height: nativeScreen.safeAreaInsets.top)
         } else { cutout = nil }
         let menuBarHeight = max(NSStatusBar.system.thickness, screen.frame.maxY - screen.visibleFrame.maxY)
-        guard let layout = NotchShelfGeometry.layout(screen: screen.frame, cutout: cutout, itemCount: items.count, menuBarHeight: menuBarHeight) else { return }
+        guard let layout = NotchShelfGeometry.layout(screen: screen.frame, cutout: cutout, itemCount: items.count, menuBarHeight: menuBarHeight,
+                                                     bodySize: isSearching ? Self.searchBodySize : nil) else { endSearchMode(); return }
         openedByHover = hover
         transitionID = UUID()
         let currentTransition = transitionID
@@ -287,6 +298,10 @@ final class ShelfPanelController: NSObject, NSWindowDelegate {
         bodyWidth = layout.body.width
         let window = panel ?? makePanel()
         panel = window
+        if isSearching, let searchView, let container = contentContainer {
+            window.acceptsKeyInSearch = true
+            if searchView.superview !== container { container.addSubview(searchView) }
+        }
         anchorButton = anchor
         dismissArmed = false
         let duration = ShelfAnimationPolicy.duration(settings: settings,
@@ -310,6 +325,7 @@ final class ShelfPanelController: NSObject, NSWindowDelegate {
         window.alphaValue = 1
         if hover { window.orderFrontRegardless() } else { window.makeKeyAndOrderFront(nil) }
         if !hover { NSApplication.shared.activate(ignoringOtherApps: true) }
+        if isSearching, let searchView { window.makeFirstResponder(searchView.initialFirstResponder) }
         if hover { NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now) }
         if duration > 0, let background = window.contentView as? ShelfHoverEffectView {
             // Icons appear once the silhouette has mostly formed, like system notch transitions.
@@ -330,8 +346,8 @@ final class ShelfPanelController: NSObject, NSWindowDelegate {
         }
     }
 
-    private func makePanel() -> NSPanel {
-        let window = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    private func makePanel() -> ShelfPanel {
+        let window = ShelfPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         window.title = "Notch Shelf"
         window.isReleasedWhenClosed = false
         window.becomesKeyOnlyIfNeeded = true
@@ -382,6 +398,9 @@ final class ShelfPanelController: NSObject, NSWindowDelegate {
         contentContainer?.frame = CGRect(origin: .zero, size: size)
         itemsScroll?.frame = CGRect(x: x, y: pad + 16, width: width, height: max(44, size.height - pad - contentTopInset - 16))
         actionStatusLabel?.frame = CGRect(x: x, y: pad, width: width, height: 16)
+        if isSearching {
+            searchView?.frame = CGRect(x: x, y: pad + 20, width: width, height: max(44, size.height - pad - contentTopInset - 20))
+        }
         updateItemButtons()
     }
 
@@ -405,7 +424,10 @@ final class ShelfPanelController: NSObject, NSWindowDelegate {
             guard let self else { return event }
             if self.contextMenuActive { return event }
             if event.type == .keyDown {
-                if event.keyCode == 53 { self.close(); return nil }
+                if event.keyCode == 53 {
+                    if self.isSearching { self.hideSearch() } else { self.close() }
+                    return nil
+                }
                 return event
             }
             if event.window === self.panel { return event }
@@ -439,6 +461,8 @@ final class ShelfPanelController: NSObject, NSWindowDelegate {
     }
 
     func close(animated: Bool = true) {
+        endSearchMode()
+        focusToRestore = nil
         pendingContextMenu = nil
         activationTimeout?.cancel()
         activationTimeout = nil
@@ -475,6 +499,7 @@ final class ShelfPanelController: NSObject, NSWindowDelegate {
     }
 
     func windowDidResignKey(_ notification: Notification) {
+        if isSearching { close(); return }
         if !contextMenuActive && outsideClickShouldClose() { close() }
     }
     @objc private func screenChanged() { close(animated: false); state.cancel(); rebuildHoverWindows() }
@@ -507,6 +532,52 @@ final class ShelfPanelController: NSObject, NSWindowDelegate {
     }
 }
 
+
+// MARK: - Search mode
+
+extension ShelfPanelController {
+    /// Opens the shelf in search mode on the display under the pointer. The panel becomes key
+    /// (only in this mode) and the app is activated so the field receives typing.
+    func showSearch(_ view: MenuSearchView) {
+        guard !isHoverSuspended else { return }
+        displays.refresh()
+        guard let screen = DisplayPolicy.target(in: displays.snapshots, sourceID: nil, pointer: NSEvent.mouseLocation,
+                                                mainID: ScreenDisplayProvider.runtimeID(of: NSScreen.main)) else { return }
+        let frontmost = NSWorkspace.shared.frontmostApplication
+        if panel?.isVisible == true { close(animated: false) }
+        focusToRestore = frontmost?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? nil : frontmost
+        isSearching = true
+        searchView = view
+        present(on: screen, sourceX: screen.frame.midX, anchor: nil, settings: hoverSettings?() ?? .defaults, hover: false)
+    }
+
+    /// Explicit dismissal (Esc, a chosen result, «open menu»): closes and gives focus back to the
+    /// previously frontmost app. Click outside and losing key go through `close()` and keep focus where it went.
+    func hideSearch() {
+        guard isSearching else { return }
+        let restore = focusToRestore
+        close()
+        if let restore, !restore.isTerminated, NSApplication.shared.isActive { _ = restore.activate() }
+    }
+
+    /// Leaves search mode without closing; `close()` calls it first.
+    fileprivate func endSearchMode() {
+        guard isSearching else { return }
+        isSearching = false
+        panel?.makeFirstResponder(nil)
+        panel?.acceptsKeyInSearch = false
+        searchView?.removeFromSuperview()
+        searchView = nil
+        itemsScroll?.isHidden = items.isEmpty
+    }
+}
+
+/// Becomes key only in search mode; otherwise keeps NSPanel's own behaviour.
+@MainActor
+final class ShelfPanel: NSPanel {
+    var acceptsKeyInSearch = false
+    override var canBecomeKey: Bool { acceptsKeyInSearch || super.canBecomeKey }
+}
 
 @MainActor
 private final class ShelfHoverView: NSView {

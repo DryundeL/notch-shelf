@@ -55,7 +55,11 @@ final class MenuSearchController {
 
     private(set) var index: MenuIndex = .empty
     /// Last storage failure, shown to the user. Only a load failure blocks writes (see `loadFailed`).
-    private(set) var storageError: MenuIndexStoreError?
+    private(set) var storageError: MenuIndexStoreError? {
+        didSet { if storageError != oldValue { onStorageErrorChanged?() } }
+    }
+    /// Called when `storageError` changes, including after a debounced save.
+    var onStorageErrorChanged: (() -> Void)?
     /// After a load failure nothing is saved or deleted until `clear()`,
     /// so a corrupt or foreign file is never overwritten silently.
     private var loadFailed = false

@@ -46,19 +46,35 @@ final class StatusItemController: NSObject, NSWindowDelegate, NSMenuDelegate {
     /// Placeholder stored in `pressTask` while a menu-search operation runs, so every existing
     /// `pressTask == nil` guard (shelf clicks, scans, drags, selection) also sees that operation.
     private var menuSearchOperation: Task<Void, Never>?
+    private lazy var menuSearch: MenuSearchController = makeMenuSearch()
+    private let hotKey = GlobalHotKey()
+    private let searchView = MenuSearchView(frame: .zero)
+    /// The hot key Carbon currently holds for us (may differ from settings after a conflict).
+    private var registeredHotKey: HotKey?
+    /// Execution or «open menu» started from search; cancelled in `stop()`.
+    private var searchTask: Task<Void, Never>?
+    /// Reading menus exposed without opening them, after each scan.
+    private var indexRefreshTask: Task<Void, Never>?
+    /// bundleID → localized name, rebuilt on every scan so search does not query per keystroke.
+    private var appNameCache: [String: String] = [:]
+    private var indexStoreUnavailable = false
+    /// Last observed Accessibility trust; a true → false transition revokes the in-memory index.
+    private var menuSearchTrusted = AXIsProcessTrusted()
     private func applySelection(saveSelection: Bool = true) {
         guard let model = settingsModel, !model.visibilityBusy, scanTask == nil, pressTask == nil else { return }
         model.applyHiddenApplications(saveSelection: saveSelection)
     }
 
     @objc private func checkAccessibility() {
+        checkMenuSearchTrust()
         guard let model = settingsModel, model.visibilityBusy || model.menuBarSectionCollapsed || !model.hiddenCandidates.isEmpty else { return }
         model.requireAccessibility()
     }
 
     private func scheduleInventoryRefresh() {
         guard inventoryRefreshTask == nil,
-              settingsWindow?.isVisible == true || (settingsModel?.settings.hiddenBundleIDs.isEmpty == false || settingsModel?.settings.menuBarSectionEnabled == true) else { return }
+              settingsWindow?.isVisible == true || (settingsModel?.settings.hiddenBundleIDs.isEmpty == false || settingsModel?.settings.menuBarSectionEnabled == true)
+                || menuSearchNeedsInventory() else { return }
         inventoryRefreshTask = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
             guard let self else { return }
@@ -110,7 +126,8 @@ final class StatusItemController: NSObject, NSWindowDelegate, NSMenuDelegate {
         // on every hover/close was a hot-path cost and could diverge from the model after a failed save.
         shelf.configureHover(settings: { [weak self] in self?.settingsModel?.settings ?? .defaults })
         configureSectionControl()
-        if !model.settings.hiddenBundleIDs.isEmpty || model.settings.menuBarSectionEnabled {
+        configureMenuSearch()
+        if !model.settings.hiddenBundleIDs.isEmpty || model.settings.menuBarSectionEnabled || menuSearchNeedsInventory() {
             refreshMenuBarItems(showReport: false, requestPermission: false)
         }
     }
@@ -338,6 +355,8 @@ final class StatusItemController: NSObject, NSWindowDelegate, NSMenuDelegate {
             }
         }
         model.onInventoryChanged = { [weak self] in self?.scheduleInventoryRefresh() }
+        model.onMenuSearchSettingsChanged = { [weak self] in self?.menuSearchSettingsChanged() }
+        model.onClearMenuIndex = { [weak self] in self?.clearMenuIndex() }
         settingsModel = model
         model.onSectionModeChanged = { [weak self, weak model] in
             guard let self else { return }
@@ -482,6 +501,7 @@ final class StatusItemController: NSObject, NSWindowDelegate, NSMenuDelegate {
         guard scanTask == nil, pressTask == nil else { return }
         settingsModel?.restoreVisibility(resetSection: false)
         let trusted = AXIsProcessTrusted()
+        checkMenuSearchTrust()
         settingsModel?.beginInventoryRefresh(permissionGranted: trusted)
         guard trusted else {
             guard requestPermission else { return }
@@ -507,6 +527,7 @@ final class StatusItemController: NSObject, NSWindowDelegate, NSMenuDelegate {
             guard !Task.isCancelled, let self else { return }
             self.scanTask = nil
             self.candidates = candidates
+            self.menuSearchInventoryChanged()
             self.settingsModel?.setMenuBarItems(candidates)
             self.updateSectionControl()
             if self.settingsModel?.settings.hiddenBundleIDs.isEmpty == false || self.settingsModel?.settings.menuBarSectionEnabled == true {
@@ -624,6 +645,7 @@ final class StatusItemController: NSObject, NSWindowDelegate, NSMenuDelegate {
     }
 
     func stop() {
+        stopMenuSearch()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         applicationObservation?.invalidate()
         applicationObservation = nil
@@ -762,6 +784,282 @@ extension StatusItemController: MenuExecutionEnvironment {
         openedMenu = nil
         await waitForInteractionEnd(pid: opened.pid, baseline: opened.baseline) {
             self.settingsModel?.revealedBundleID == opened.bundleID
+        }
+    }
+}
+
+// MARK: - Menu search wiring
+
+extension StatusItemController {
+    private func makeMenuSearch() -> MenuSearchController {
+        let store: FileMenuIndexStore?
+        do { store = try FileMenuIndexStore.production() } catch {
+            store = nil
+            indexStoreUnavailable = true
+        }
+        return MenuSearchController(store: store, source: ScannerSnapshotSource(scanner: scanner),
+                                    settings: { [weak self] in self?.settingsModel?.settings ?? .defaults },
+                                    appName: { [weak self] in self?.cachedAppName($0) })
+    }
+
+    /// Called once from `init`, after the settings model exists.
+    fileprivate func configureMenuSearch() {
+        menuSearch.environment = self
+        menuSearch.onStorageErrorChanged = { [weak self] in self?.syncMenuIndexStorageError() }
+        let observer = MenuOpenObserver()
+        observer.onMenuOpened = { [weak self] pid, menu in self?.menuOpened(pid: pid, menu: menu) }
+        menuOpenObserver = observer
+        hotKey.onPressed = { [weak self] in self?.toggleMenuSearch() }
+        searchView.onQueryChanged = { [weak self] query in self?.updateSearchResults(query) }
+        searchView.onExecute = { [weak self] result in
+            self?.runSearchOperation { await $0.execute(result) }
+        }
+        searchView.onOpenMenu = { [weak self] candidate in
+            self?.runSearchOperation { await $0.openMenu(of: candidate) }
+        }
+        searchView.onCancel = { [weak self] in self?.shelf.hideSearch() }
+        searchView.onRequestAccessibility = { [weak self] in self?.requestAccessibilityForSearch() }
+        let workspace = NSWorkspace.shared.notificationCenter
+        workspace.addObserver(self, selector: #selector(runningApplicationsChanged), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(runningApplicationsChanged), name: NSWorkspace.didLaunchApplicationNotification, object: nil)
+        menuSearch.loadPersisted()
+        syncMenuIndexStorageError()
+        applyHotKeyRegistration()
+        updateMenuObservation()
+    }
+
+    /// Teardown on main, before the settings model (which the index save reads) is released.
+    fileprivate func stopMenuSearch() {
+        searchTask?.cancel()
+        searchTask = nil
+        indexRefreshTask?.cancel()
+        indexRefreshTask = nil
+        hotKey.onPressed = nil
+        hotKey.unregister()
+        registeredHotKey = nil
+        menuOpenObserver?.onMenuOpened = nil
+        menuOpenObserver?.stopAll()
+        menuSearch.flushPendingSave()
+    }
+
+    fileprivate func menuSearchNeedsInventory() -> Bool {
+        settingsModel?.settings.menuSearchEnabled == true && AXIsProcessTrusted()
+    }
+
+    // MARK: Trust
+
+    /// Detects loss and return of Accessibility. Loss stops observing and empties the in-memory index
+    /// (the file stays); return reloads the file and rescans.
+    @discardableResult
+    fileprivate func checkMenuSearchTrust() -> Bool {
+        let trusted = AXIsProcessTrusted()
+        guard trusted != menuSearchTrusted else { return trusted }
+        menuSearchTrusted = trusted
+        if trusted {
+            menuSearch.loadPersisted()
+            syncMenuIndexStorageError()
+            updateMenuObservation()
+            scheduleInventoryRefresh()
+        } else {
+            indexRefreshTask?.cancel()
+            indexRefreshTask = nil
+            menuOpenObserver?.stopAll()
+            menuSearch.accessibilityRevoked()
+            if shelf.isSearching { searchView.showAccessibilityRequired() }
+        }
+        return trusted
+    }
+
+    private func requestAccessibilityForSearch() {
+        shelf.close()
+        // Shows the system prompt that leads to Privacy & Security → Accessibility.
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(options)
+        showSettings()
+    }
+
+    // MARK: Observation and indexing
+
+    @objc private func runningApplicationsChanged() { updateMenuObservation() }
+
+    /// Observes only pids of scanned, still running owners, and only while search is on and trusted.
+    private func updateMenuObservation() {
+        guard let observer = menuOpenObserver else { return }
+        guard settingsModel?.settings.menuSearchEnabled == true, menuSearchTrusted, AXIsProcessTrusted() else {
+            observer.stopAll()
+            return
+        }
+        observer.observe(pids: Set(candidates.compactMap { pid(for: $0.id) }))
+    }
+
+    fileprivate func menuSearchInventoryChanged() {
+        var names: [String: String] = [:]
+        for candidate in candidates where names[candidate.bundleID] == nil {
+            if let name = NSRunningApplication(processIdentifier: candidate.pid)?.localizedName { names[candidate.bundleID] = name }
+        }
+        appNameCache = names
+        updateMenuObservation()
+        indexRefreshTask?.cancel()
+        indexRefreshTask = nil
+        guard settingsModel?.settings.menuSearchEnabled == true, menuSearchTrusted else { return }
+        let controller = menuSearch
+        indexRefreshTask = Task { [weak self] in
+            await controller.refreshFromCandidates()
+            guard !Task.isCancelled, let self else { return }
+            self.indexRefreshTask = nil
+            self.refreshVisibleSearch()
+        }
+    }
+
+    /// Feeds the execution waiter first, then records the menu if it belongs to a scanned status item.
+    private func menuOpened(pid: pid_t, menu: AXUIElement) {
+        menuDidOpen(pid: pid, menu: menu)
+        guard settingsModel?.settings.menuSearchEnabled == true, menuSearchTrusted else { return }
+        let owners = candidates.filter { $0.pid == pid && self.pid(for: $0.id) == pid }
+        guard !owners.isEmpty else { return }
+        let ref = AXElementRef(menu)
+        let scanner = self.scanner
+        Task { [weak self] in
+            for owner in owners {
+                guard await scanner.isMenu(ref, of: owner.id) else { continue }
+                let entries = await scanner.indexSnapshot(menu: ref)
+                guard let self, !entries.isEmpty, self.menuSearchTrusted,
+                      self.settingsModel?.settings.menuSearchEnabled == true else { return }
+                self.menuSearch.record(bundleID: owner.bundleID, item: owner.identity, entries: entries)
+                self.refreshVisibleSearch()
+                return
+            }
+        }
+    }
+
+    // MARK: Settings
+
+    fileprivate func menuSearchSettingsChanged() {
+        menuSearch.settingsChanged()
+        syncMenuIndexStorageError()
+        applyHotKeyRegistration()
+        updateMenuObservation()
+        if settingsModel?.settings.menuSearchEnabled == true {
+            refreshVisibleSearch()
+            if candidates.isEmpty { scheduleInventoryRefresh() }
+        } else {
+            indexRefreshTask?.cancel()
+            indexRefreshTask = nil
+            shelf.hideSearch()
+        }
+    }
+
+    fileprivate func clearMenuIndex() {
+        menuSearch.clear()
+        syncMenuIndexStorageError()
+        refreshVisibleSearch()
+    }
+
+    /// Registers the configured hot key. On failure the previous working one is restored if possible;
+    /// the settings show why the configured one is not active.
+    private func applyHotKeyRegistration() {
+        guard let model = settingsModel else { return }
+        let settings = model.settings
+        guard settings.menuSearchEnabled else {
+            hotKey.unregister()
+            registeredHotKey = nil
+            model.menuSearchStatus = nil
+            return
+        }
+        let wanted = settings.menuSearchHotKey
+        if registeredHotKey == wanted, model.menuSearchStatus == nil { return }
+        let previous = registeredHotKey
+        do {
+            try hotKey.register(wanted)
+            registeredHotKey = wanted
+            model.menuSearchStatus = nil
+        } catch {
+            // `register` already unregistered the previous hot key.
+            registeredHotKey = nil
+            model.menuSearchStatus = (error as? GlobalHotKey.RegistrationError) == .conflict
+                ? L("Сочетание занято другим приложением.")
+                : L("Не удалось зарегистрировать сочетание клавиш.")
+            if let previous, previous != wanted, (try? hotKey.register(previous)) != nil { registeredHotKey = previous }
+        }
+    }
+
+    private func syncMenuIndexStorageError() {
+        guard let model = settingsModel else { return }
+        if let error = menuSearch.storageError {
+            model.menuIndexStorageError = Self.menuIndexStorageMessage(error)
+        } else if indexStoreUnavailable, model.settings.menuIndexPersistenceEnabled {
+            model.menuIndexStorageError = L("Папка для файла индекса меню недоступна. Индекс хранится только в памяти.")
+        } else {
+            model.menuIndexStorageError = nil
+        }
+    }
+
+    static func menuIndexStorageMessage(_ error: MenuIndexStoreError) -> String {
+        switch error {
+        case .unreadable:
+            return L("Файл индекса меню повреждён или не читается. Он оставлен без изменений; «Очистить индекс» удалит его.")
+        case .unsupportedVersion:
+            return L("Файл индекса меню создан другой версией приложения. Он оставлен без изменений; «Очистить индекс» удалит его.")
+        case .insecurePermissions:
+            return L("У файла индекса меню небезопасные права доступа, он не прочитан. «Очистить индекс» удалит его.")
+        case .writeFailed:
+            return L("Не удалось записать или удалить файл индекса меню.")
+        }
+    }
+
+    // MARK: Search panel
+
+    private func toggleMenuSearch() {
+        if shelf.isSearching { shelf.hideSearch(); return }
+        guard settingsModel?.settings.menuSearchEnabled == true else { return }
+        guard checkMenuSearchTrust() else {
+            // No scanning without Accessibility: only the explanation.
+            searchView.showAccessibilityRequired()
+            shelf.showSearch(searchView)
+            return
+        }
+        searchView.reset()
+        updateSearchResults("")
+        shelf.showSearch(searchView)
+        if candidates.isEmpty { scheduleInventoryRefresh() }
+    }
+
+    private func refreshVisibleSearch() {
+        guard shelf.isSearching, menuSearchTrusted else { return }
+        updateSearchResults(searchView.query)
+    }
+
+    private func updateSearchResults(_ query: String) {
+        let results = menuSearch.search(query)
+        let unindexed = menuSearch.unindexedOwners()
+        var names: [String: String] = [:]
+        for bundleID in Set(results.map(\.bundleID) + unindexed.map(\.bundleID)) {
+            if let name = cachedAppName(bundleID) { names[bundleID] = name }
+        }
+        searchView.show(results: results, unindexed: unindexed, appNames: names)
+    }
+
+    private func cachedAppName(_ bundleID: String) -> String? {
+        if let name = appNameCache[bundleID] { return name }
+        // Owners known only from the saved index: resolve once per scan cycle.
+        let name = MenuSearchController.runningAppName(bundleID) ?? bundleID
+        appNameCache[bundleID] = name
+        return name
+    }
+
+    /// Closes search first so the target menu is not covered, then runs one operation at a time.
+    private func runSearchOperation(_ operation: @escaping @MainActor (MenuSearchController) async -> String) {
+        guard searchTask == nil else {
+            shelf.showActionStatus(L("Предыдущая операция ещё выполняется."))
+            return
+        }
+        shelf.hideSearch()
+        let controller = menuSearch
+        searchTask = Task { [weak self] in
+            let message = await operation(controller)
+            guard !Task.isCancelled, let self else { return }
+            self.searchTask = nil
+            self.shelf.showActionStatus(message)
         }
     }
 }

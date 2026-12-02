@@ -26,6 +26,9 @@ extension MenuBarScanner {
         return result == .success || result == .cannotComplete
     }
 
+    /// `indexSnapshot(menu:)` for a menu handed over from the main actor.
+    func indexSnapshot(menu: AXElementRef) -> [MenuIndexEntry] { indexSnapshot(menu: menu.element) }
+
     /// True if `menu` is the `AXMenu` of the scanned status item `id` (its parent or one of its children).
     /// A menu of the same process opened from elsewhere must never be walked.
     func isMenu(_ menu: AXElementRef, of id: UUID) -> Bool {
