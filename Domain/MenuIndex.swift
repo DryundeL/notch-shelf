@@ -1,0 +1,76 @@
+import Foundation
+
+struct MenuItemIdentity: Codable, Equatable, Sendable {
+    var axIdentifier: String?
+    var position: Int
+    var ownerItemCount: Int
+}
+
+struct MenuIndexEntry: Codable, Equatable, Sendable {
+    var path: [String]
+    var positions: [Int]
+    var enabled: Bool
+    var checked: Bool
+}
+
+struct MenuIndexOwner: Codable, Equatable, Sendable {
+    var bundleID: String
+    var item: MenuItemIdentity
+    var entries: [MenuIndexEntry]
+    var observedAt: Date
+    var lastExecutedAt: [String: Date]
+}
+
+struct MenuIndex: Codable, Equatable, Sendable {
+    static let schemaVersion = 1
+    static let maxPersistentOwners = 64
+    static let maxEntries = 128
+    static let maxDepth = 6
+    static let pidPrefix = "pid:"
+
+    var schemaVersion: Int
+    var owners: [MenuIndexOwner]
+
+    static let empty = MenuIndex(schemaVersion: MenuIndex.schemaVersion, owners: [])
+
+    private static let bundleIDChars = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_")
+
+    /// Validates the persistable form: `pid:`-prefixed owners are in-memory only and rejected here.
+    var isValid: Bool {
+        schemaVersion == Self.schemaVersion &&
+        owners.count <= Self.maxPersistentOwners &&
+        owners.allSatisfy { owner in
+            !owner.bundleID.isEmpty && owner.bundleID.utf8.count <= 255 &&
+            owner.bundleID.unicodeScalars.allSatisfy { Self.bundleIDChars.contains($0) } &&
+            (owner.item.axIdentifier?.utf8.count ?? 0) <= 128 &&
+            owner.entries.count <= Self.maxEntries &&
+            owner.entries.allSatisfy { entry in
+                !entry.path.isEmpty && entry.path.count <= Self.maxDepth && entry.positions.count == entry.path.count
+            }
+        }
+    }
+
+    func replacing(_ owner: MenuIndexOwner) -> MenuIndex {
+        var copy = self
+        if let i = copy.owners.firstIndex(where: { $0.bundleID == owner.bundleID && $0.item == owner.item }) {
+            copy.owners[i] = owner
+        } else {
+            copy.owners.append(owner)
+        }
+        return copy
+    }
+
+    func removing(bundleID: String) -> MenuIndex {
+        var copy = self
+        copy.owners.removeAll { $0.bundleID == bundleID }
+        return copy
+    }
+
+    func persistable(excluding: Set<String>) -> MenuIndex {
+        let kept = owners
+            .filter { !$0.bundleID.hasPrefix(Self.pidPrefix) && !excluding.contains($0.bundleID) }
+            .sorted { $0.observedAt > $1.observedAt }
+            .prefix(Self.maxPersistentOwners)
+        return MenuIndex(schemaVersion: schemaVersion, owners: Array(kept))
+    }
+}
