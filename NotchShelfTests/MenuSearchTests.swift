@@ -773,7 +773,7 @@ final class MenuSearchControllerTests: XCTestCase {
         XCTAssertEqual(c.search("zebra").count, 1)
     }
 
-    func testSaveErrorIsReportedAndNotRetried() {
+    func testSaveErrorDoesNotBlockNextSave() {
         store.saveError = .writeFailed
         let c = makeController()
         c.record(bundleID: "com.a", item: item(), entries: [entry(["File"])])
@@ -782,6 +782,60 @@ final class MenuSearchControllerTests: XCTestCase {
         store.saveError = nil
         c.record(bundleID: "com.a", item: item(), entries: [entry(["Edit"])])
         c.flushPendingSave()
+        XCTAssertEqual(store.saves.count, 1)
+        XCTAssertNil(c.storageError)
+    }
+
+    func testRevokeDuringRefreshStopsRecording() async {
+        let slow = SlowSnapshotSource()
+        let c = MenuSearchController(store: store, source: slow, settings: { [unowned self] in self.settings },
+                                     now: { [unowned self] in self.t0 }, appName: { _ in nil }, saveDelay: .zero)
+        var a = MenuBarScanner.Candidate(id: UUID(), pid: 1, bundleID: "com.a", label: "A")
+        a.identity = item(0)
+        var b = MenuBarScanner.Candidate(id: UUID(), pid: 2, bundleID: "com.b", label: "B")
+        b.identity = item(1)
+        slow.list = [a, b]
+        let refresh = Task { await c.refreshFromCandidates() }
+        await slow.waitUntilSuspended()
+        c.accessibilityRevoked()
+        slow.resume([entry(["File"])])
+        await refresh.value
+        XCTAssertEqual(c.index, .empty)
+        c.flushPendingSave()
         XCTAssertTrue(store.saves.isEmpty)
     }
+
+    func testUnindexedIgnoresMovedIdentifiedItem() async {
+        let c = makeController()
+        c.record(bundleID: "com.a", item: item(0, ax: "x"), entries: [entry(["File"])])
+        var moved = MenuBarScanner.Candidate(id: UUID(), pid: 1, bundleID: "com.a", label: "A")
+        moved.identity = item(5, ax: "x", count: 3)
+        var resized = MenuBarScanner.Candidate(id: UUID(), pid: 2, bundleID: "com.b", label: "B")
+        resized.identity = item(0, count: 3)
+        c.record(bundleID: "com.b", item: item(0, count: 2), entries: [entry(["Edit"])])
+        source.list = [moved, resized]
+        await c.refreshFromCandidates()
+        XCTAssertEqual(c.unindexedOwners().map(\.bundleID), ["com.b"])
+    }
+}
+
+@MainActor
+private final class SlowSnapshotSource: MenuSnapshotSource {
+    var list: [MenuBarScanner.Candidate] = []
+    private var continuation: CheckedContinuation<[MenuIndexEntry], Never>?
+    private var waiter: CheckedContinuation<Void, Never>?
+
+    func candidates() async -> [MenuBarScanner.Candidate] { list }
+    func indexSnapshot(_ id: UUID) async -> [MenuIndexEntry] {
+        await withCheckedContinuation { cont in
+            continuation = cont
+            waiter?.resume()
+            waiter = nil
+        }
+    }
+    func waitUntilSuspended() async {
+        if continuation != nil { return }
+        await withCheckedContinuation { waiter = $0 }
+    }
+    func resume(_ entries: [MenuIndexEntry]) { continuation?.resume(returning: entries); continuation = nil }
 }
