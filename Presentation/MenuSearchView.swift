@@ -268,7 +268,9 @@ final class MenuSearchView: NSView, NSTextFieldDelegate {
         case #selector(NSResponder.moveUp(_:)): return handleKey(KeyCode.up)
         case #selector(NSResponder.moveDown(_:)): return handleKey(KeyCode.down)
         case #selector(NSResponder.insertNewline(_:)): return handleKey(KeyCode.enter)
-        case #selector(NSResponder.cancelOperation(_:)): return handleKey(KeyCode.escape)
+        case #selector(NSResponder.cancelOperation(_:)):
+            // Leave Esc to the input method while it is composing.
+            return textView.hasMarkedText() ? false : handleKey(KeyCode.escape)
         default: return false
         }
     }

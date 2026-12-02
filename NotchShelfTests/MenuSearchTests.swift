@@ -595,8 +595,10 @@ private final class FakeMenuIndexStore: MenuIndexStore, @unchecked Sendable {
 private final class FakeSnapshotSource: MenuSnapshotSource {
     var list: [MenuBarScanner.Candidate] = []
     var snapshots: [UUID: [MenuIndexEntry]] = [:]
+    private(set) var reads: [UUID] = []
     func candidates() async -> [MenuBarScanner.Candidate] { list }
-    func indexSnapshot(_ id: UUID) async -> [MenuIndexEntry] { snapshots[id] ?? [] }
+    func indexSnapshot(_ id: UUID) async -> [MenuIndexEntry] { reads.append(id); return snapshots[id] ?? [] }
+    func resetReads() { reads = [] }
 }
 
 @MainActor
@@ -793,6 +795,42 @@ final class MenuSearchControllerTests: XCTestCase {
         await c.refreshFromCandidates()
         XCTAssertEqual(c.index.owners.map(\.bundleID), ["com.a"])
         XCTAssertEqual(c.unindexedOwners().map(\.bundleID), ["com.b"])
+    }
+
+    func testRefreshOnlyReadsNewOrUnindexedCandidates() async {
+        let c = makeController()
+        var a = MenuBarScanner.Candidate(id: UUID(), pid: 1, bundleID: "com.a", label: "A")
+        a.identity = item(0)
+        var lazy = MenuBarScanner.Candidate(id: UUID(), pid: 2, bundleID: "com.b", label: "B")
+        lazy.identity = item(0)
+        source.list = [a, lazy]
+        source.snapshots[a.id] = [entry(["File"])]
+        await c.refreshFromCandidates()
+        XCTAssertEqual(Set(source.reads), [a.id, lazy.id])
+
+        var added = MenuBarScanner.Candidate(id: UUID(), pid: 3, bundleID: "com.c", label: "C")
+        added.identity = item(0)
+        source.list = [a, lazy, added]
+        source.resetReads()
+        await c.refreshFromCandidates(onlyNewOrUnindexed: true)
+        // `a` is known and indexed: not re-read. `lazy` has no owner, `added` is new.
+        XCTAssertEqual(Set(source.reads), [lazy.id, added.id])
+
+        source.resetReads()
+        await c.refreshFromCandidates()
+        XCTAssertEqual(Set(source.reads), [a.id, lazy.id, added.id])
+    }
+
+    func testRefreshNeverReadsExcludedCandidates() async {
+        let c = makeController()
+        var x = MenuBarScanner.Candidate(id: UUID(), pid: 3, bundleID: "com.x", label: "X")
+        x.identity = item(0)
+        source.list = [x]
+        source.snapshots[x.id] = [entry(["File"])]
+        settings.menuIndexExcludedBundleIDs = ["com.x"]
+        await c.refreshFromCandidates()
+        await c.refreshFromCandidates(onlyNewOrUnindexed: true)
+        XCTAssertEqual(source.reads, [])
     }
 
     func testSearchDisabledReturnsEmpty() {

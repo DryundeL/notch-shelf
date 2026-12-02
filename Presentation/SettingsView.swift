@@ -60,6 +60,8 @@ final class SettingsModel: ObservableObject {
     /// Fired after menu search enable/hot key/persistence/exclusions were saved.
     var onMenuSearchSettingsChanged: (() -> Void)?
     var onClearMenuIndex: (() -> Void)?
+    /// true while the hot key recorder captures a shortcut (the global hot key must not fire then).
+    var onHotKeyRecordingChanged: ((Bool) -> Void)?
     /// Hot key conflict or index storage problems; set by the search coordinator.
     @Published var menuSearchStatus: String?
     @Published var menuIndexStorageError: String?
@@ -452,6 +454,7 @@ struct SettingsView: View {
     private func startRecording() {
         stopRecording()
         recordingHotKey = true
+        model.onHotKeyRecordingChanged?(true)
         let window = NSApp.keyWindow
         recordingWindow = window
         hotKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
@@ -470,7 +473,9 @@ struct SettingsView: View {
         if let hotKeyMonitor { NSEvent.removeMonitor(hotKeyMonitor) }
         hotKeyMonitor = nil
         recordingWindow = nil
+        let wasRecording = recordingHotKey
         recordingHotKey = false
+        if wasRecording { model.onHotKeyRecordingChanged?(false) }
     }
 
     var body: some View {

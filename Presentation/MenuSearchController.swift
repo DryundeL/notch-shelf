@@ -102,12 +102,27 @@ final class MenuSearchController {
         }
     }
 
-    func refreshFromCandidates() async {
+    /// Reads the menus of the current candidates without opening them. `onlyNewOrUnindexed` skips
+    /// candidates already seen by the previous refresh whose item has an indexed owner (used after
+    /// process changes; a full read happens only on activation and explicit settings changes).
+    /// Excluded owners are skipped before any AX read.
+    func refreshFromCandidates(onlyNewOrUnindexed: Bool = false) async {
         let started = generation
         let found = await source.candidates()
         guard generation == started else { return }
+        let previous = candidates
         candidates = found
         for candidate in found {
+            guard !settings().menuIndexExcludedBundleIDs.contains(candidate.bundleID) else { continue }
+            if onlyNewOrUnindexed {
+                let known = previous.contains {
+                    $0.pid == candidate.pid && $0.bundleID == candidate.bundleID && $0.identity == candidate.identity
+                }
+                let indexed = index.owners.contains {
+                    $0.bundleID == candidate.bundleID && Self.sameItem($0.item, candidate.identity)
+                }
+                if known && indexed { continue }
+            }
             let entries = await source.indexSnapshot(candidate.id)
             guard generation == started else { return }
             // Empty means a lazy menu: keep what was learned earlier.

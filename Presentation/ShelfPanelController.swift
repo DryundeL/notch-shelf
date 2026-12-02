@@ -425,6 +425,8 @@ final class ShelfPanelController: NSObject, NSWindowDelegate {
             if self.contextMenuActive { return event }
             if event.type == .keyDown {
                 if event.keyCode == 53 {
+                    // Esc during IME composition cancels the composition, not the search.
+                    if self.isSearching, (self.panel?.firstResponder as? NSTextView)?.hasMarkedText() == true { return event }
                     if self.isSearching { self.hideSearch() } else { self.close() }
                     return nil
                 }

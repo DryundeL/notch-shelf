@@ -60,6 +60,17 @@ final class StatusItemController: NSObject, NSWindowDelegate, NSMenuDelegate {
     private var indexStoreUnavailable = false
     /// Last observed Accessibility trust; a true → false transition revokes the in-memory index.
     private var menuSearchTrusted = AXIsProcessTrusted()
+    /// Indexing (scans for search, menu reads, observation) is user-initiated: set by the first hot key
+    /// press, or at startup when the saved index already has owners.
+    private var menuSearchActivated = false
+    /// The next index refresh reads every candidate (activation, settings change), not only new ones.
+    private var pendingFullIndexRefresh = false
+    /// Recording of a menu opened by the user; replaced by the next open, cancelled in `stop()`.
+    private var menuRecordTask: Task<Void, Never>?
+    /// Set while the settings recorder captures a new shortcut: the global hot key is unregistered.
+    private var hotKeyRecording = false
+    /// The working hot key before recording started, kept as the fallback for a conflicting new one.
+    private var hotKeyBeforeRecording: HotKey?
     private func applySelection(saveSelection: Bool = true) {
         guard let model = settingsModel, !model.visibilityBusy, scanTask == nil, pressTask == nil else { return }
         model.applyHiddenApplications(saveSelection: saveSelection)
@@ -357,6 +368,7 @@ final class StatusItemController: NSObject, NSWindowDelegate, NSMenuDelegate {
         model.onInventoryChanged = { [weak self] in self?.scheduleInventoryRefresh() }
         model.onMenuSearchSettingsChanged = { [weak self] in self?.menuSearchSettingsChanged() }
         model.onClearMenuIndex = { [weak self] in self?.clearMenuIndex() }
+        model.onHotKeyRecordingChanged = { [weak self] recording in self?.hotKeyRecordingChanged(recording) }
         settingsModel = model
         model.onSectionModeChanged = { [weak self, weak model] in
             guard let self else { return }
@@ -507,7 +519,7 @@ final class StatusItemController: NSObject, NSWindowDelegate, NSMenuDelegate {
             guard requestPermission else { return }
             let alert = NSAlert()
             alert.messageText = L("Доступ к значкам menu bar")
-            alert.informativeText = L("Для чтения ролей и доступных действий нужен Accessibility. Содержимое меню и снимки не собираются. После выдачи доступа повторите сканирование.")
+            alert.informativeText = L("Для чтения ролей и доступных действий значков нужен Accessibility. Снимки экрана не собираются. Содержимое меню не собирается, пока не используется поиск по меню: после первого нажатия его сочетания названия пунктов меню значков читаются и хранятся локально; индекс можно очистить или выключить, а приложения — исключить в настройках. После выдачи доступа повторите сканирование.")
             alert.addButton(withTitle: L("Запросить доступ"))
             alert.addButton(withTitle: L("Отмена"))
             if alert.runModal() == .alertFirstButtonReturn {
@@ -823,6 +835,9 @@ extension StatusItemController {
         workspace.addObserver(self, selector: #selector(runningApplicationsChanged), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
         workspace.addObserver(self, selector: #selector(runningApplicationsChanged), name: NSWorkspace.didLaunchApplicationNotification, object: nil)
         menuSearch.loadPersisted()
+        // The user already used search on an earlier launch: keep the index current from the start.
+        menuSearchActivated = !menuSearch.index.owners.isEmpty
+        pendingFullIndexRefresh = menuSearchActivated
         syncMenuIndexStorageError()
         applyHotKeyRegistration()
         updateMenuObservation()
@@ -834,6 +849,8 @@ extension StatusItemController {
         searchTask = nil
         indexRefreshTask?.cancel()
         indexRefreshTask = nil
+        menuRecordTask?.cancel()
+        menuRecordTask = nil
         hotKey.onPressed = nil
         hotKey.unregister()
         registeredHotKey = nil
@@ -843,7 +860,16 @@ extension StatusItemController {
     }
 
     fileprivate func menuSearchNeedsInventory() -> Bool {
-        settingsModel?.settings.menuSearchEnabled == true && AXIsProcessTrusted()
+        settingsModel?.settings.menuSearchEnabled == true && menuSearchActivated && AXIsProcessTrusted()
+    }
+
+    /// First use: start scanning, observing and a full read of the current icons.
+    private func activateMenuSearch() {
+        guard !menuSearchActivated else { return }
+        menuSearchActivated = true
+        pendingFullIndexRefresh = true
+        updateMenuObservation()
+        if candidates.isEmpty { scheduleInventoryRefresh() } else { startIndexRefresh() }
     }
 
     // MARK: Trust
@@ -863,6 +889,8 @@ extension StatusItemController {
         } else {
             indexRefreshTask?.cancel()
             indexRefreshTask = nil
+            menuRecordTask?.cancel()
+            menuRecordTask = nil
             menuOpenObserver?.stopAll()
             menuSearch.accessibilityRevoked()
             if shelf.isSearching { searchView.showAccessibilityRequired() }
@@ -885,7 +913,7 @@ extension StatusItemController {
     /// Observes only pids of scanned, still running owners, and only while search is on and trusted.
     private func updateMenuObservation() {
         guard let observer = menuOpenObserver else { return }
-        guard settingsModel?.settings.menuSearchEnabled == true, menuSearchTrusted, AXIsProcessTrusted() else {
+        guard settingsModel?.settings.menuSearchEnabled == true, menuSearchActivated, menuSearchTrusted, AXIsProcessTrusted() else {
             observer.stopAll()
             return
         }
@@ -899,12 +927,19 @@ extension StatusItemController {
         }
         appNameCache = names
         updateMenuObservation()
+        startIndexRefresh()
+    }
+
+    /// After a process change only new or unindexed icons are read; see `pendingFullIndexRefresh`.
+    private func startIndexRefresh() {
         indexRefreshTask?.cancel()
         indexRefreshTask = nil
-        guard settingsModel?.settings.menuSearchEnabled == true, menuSearchTrusted else { return }
+        guard settingsModel?.settings.menuSearchEnabled == true, menuSearchActivated, menuSearchTrusted else { return }
+        let full = pendingFullIndexRefresh
+        pendingFullIndexRefresh = false
         let controller = menuSearch
         indexRefreshTask = Task { [weak self] in
-            await controller.refreshFromCandidates()
+            await controller.refreshFromCandidates(onlyNewOrUnindexed: !full)
             guard !Task.isCancelled, let self else { return }
             self.indexRefreshTask = nil
             self.refreshVisibleSearch()
@@ -914,16 +949,19 @@ extension StatusItemController {
     /// Feeds the execution waiter first, then records the menu if it belongs to a scanned status item.
     private func menuOpened(pid: pid_t, menu: AXUIElement) {
         menuDidOpen(pid: pid, menu: menu)
-        guard settingsModel?.settings.menuSearchEnabled == true, menuSearchTrusted else { return }
-        let owners = candidates.filter { $0.pid == pid && self.pid(for: $0.id) == pid }
+        guard let settings = settingsModel?.settings, settings.menuSearchEnabled, menuSearchActivated, menuSearchTrusted else { return }
+        let excluded = Set(settings.menuIndexExcludedBundleIDs)
+        // Excluded owners are dropped before any AX read.
+        let owners = candidates.filter { $0.pid == pid && !excluded.contains($0.bundleID) && self.pid(for: $0.id) == pid }
         guard !owners.isEmpty else { return }
         let ref = AXElementRef(menu)
         let scanner = self.scanner
-        Task { [weak self] in
+        menuRecordTask?.cancel()
+        menuRecordTask = Task { [weak self] in
             for owner in owners {
                 guard await scanner.isMenu(ref, of: owner.id) else { continue }
                 let entries = await scanner.indexSnapshot(menu: ref)
-                guard let self, !entries.isEmpty, self.menuSearchTrusted,
+                guard !Task.isCancelled, let self, !entries.isEmpty, self.menuSearchTrusted,
                       self.settingsModel?.settings.menuSearchEnabled == true else { return }
                 self.menuSearch.record(bundleID: owner.bundleID, item: owner.identity, entries: entries)
                 self.refreshVisibleSearch()
@@ -941,7 +979,10 @@ extension StatusItemController {
         updateMenuObservation()
         if settingsModel?.settings.menuSearchEnabled == true {
             refreshVisibleSearch()
-            if candidates.isEmpty { scheduleInventoryRefresh() }
+            if menuSearchActivated {
+                pendingFullIndexRefresh = true
+                if candidates.isEmpty { scheduleInventoryRefresh() } else { startIndexRefresh() }
+            }
         } else {
             indexRefreshTask?.cancel()
             indexRefreshTask = nil
@@ -958,17 +999,19 @@ extension StatusItemController {
     /// Registers the configured hot key. On failure the previous working one is restored if possible;
     /// the settings show why the configured one is not active.
     private func applyHotKeyRegistration() {
-        guard let model = settingsModel else { return }
+        guard let model = settingsModel, !hotKeyRecording else { return }
         let settings = model.settings
         guard settings.menuSearchEnabled else {
             hotKey.unregister()
             registeredHotKey = nil
+            hotKeyBeforeRecording = nil
             model.menuSearchStatus = nil
             return
         }
         let wanted = settings.menuSearchHotKey
         if registeredHotKey == wanted, model.menuSearchStatus == nil { return }
-        let previous = registeredHotKey
+        let previous = registeredHotKey ?? hotKeyBeforeRecording
+        hotKeyBeforeRecording = nil
         do {
             try hotKey.register(wanted)
             registeredHotKey = wanted
@@ -980,6 +1023,20 @@ extension StatusItemController {
                 ? L("Сочетание занято другим приложением.")
                 : L("Не удалось зарегистрировать сочетание клавиш.")
             if let previous, previous != wanted, (try? hotKey.register(previous)) != nil { registeredHotKey = previous }
+        }
+    }
+
+    /// The recorder must receive the current shortcut too, so the global hot key is off while it records.
+    fileprivate func hotKeyRecordingChanged(_ recording: Bool) {
+        guard recording != hotKeyRecording else { return }
+        if recording {
+            hotKeyBeforeRecording = registeredHotKey
+            hotKey.unregister()
+            registeredHotKey = nil
+            hotKeyRecording = true
+        } else {
+            hotKeyRecording = false
+            applyHotKeyRegistration()
         }
     }
 
@@ -1021,7 +1078,7 @@ extension StatusItemController {
         searchView.reset()
         updateSearchResults("")
         shelf.showSearch(searchView)
-        if candidates.isEmpty { scheduleInventoryRefresh() }
+        activateMenuSearch()
     }
 
     private func refreshVisibleSearch() {
