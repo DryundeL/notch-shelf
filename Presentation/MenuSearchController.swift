@@ -18,8 +18,41 @@ final class ScannerSnapshotSource: MenuSnapshotSource {
     func indexSnapshot(_ id: UUID) async -> [MenuIndexEntry] { await scanner.indexSnapshot(id) }
 }
 
+/// How an open attempt reaches the owner's status item.
+enum MenuOpenTrigger: Hashable, Sendable {
+    /// AXPress on the scanned status item.
+    case press
+    /// Synthetic click through the shelf's forwarding path; only for items whose menu was indexed.
+    case forwardClick
+}
+
+/// Side effects needed to execute an indexed item. Implemented by `StatusItemController`;
+/// tests use a fake.
+@MainActor
+protocol MenuExecutionEnvironment: AnyObject {
+    /// Claims the app-wide one-operation gate shared with the shelf (`pressTask`); false if busy.
+    func beginOperation() -> Bool
+    func endOperation()
+    func liveItems(bundleID: String) async -> [LiveStatusItem]
+    /// pid of the scanned item, only if its process still runs with the scanned bundle ID.
+    func pid(for candidateID: UUID) -> pid_t?
+    func hiddenPlace(bundleID: String) -> HiddenPlace
+    /// Temporarily shows a shelf-hidden owner. nil on success, otherwise a localized reason.
+    func reveal(bundleID: String) async -> String?
+    /// Ends a temporary reveal; a no-op if nothing is revealed.
+    func endReveal()
+    /// Arms a one-shot wait for a menu of this status item, fires `trigger`, waits up to `timeout`.
+    /// Returns only a menu that belongs to the item.
+    func waitForMenu(of candidateID: UUID, after trigger: MenuOpenTrigger, timeout: Duration) async -> AXElementRef?
+    func perform(_ entry: MenuIndexEntry, in menu: AXElementRef) async -> MenuExecutionOutcome
+    /// Returns once the menu has closed (bounded).
+    func waitUntilClosed(_ menu: AXElementRef) async
+}
+
 @MainActor
 final class MenuSearchController {
+    weak var environment: MenuExecutionEnvironment?
+
     private(set) var index: MenuIndex = .empty
     /// Last storage failure, shown to the user. Only a load failure blocks writes (see `loadFailed`).
     private(set) var storageError: MenuIndexStoreError?
@@ -170,6 +203,115 @@ final class MenuSearchController {
         saveTask?.cancel()
         saveTask = nil
         performSave()
+    }
+
+    // MARK: Execution
+
+    /// Executes exactly the indexed item or presses nothing. Returns a message for `showActionStatus`.
+    func execute(_ result: MenuSearchResult) async -> String {
+        guard let environment, isExecutable(result.bundleID) else { return L("Выполнение недоступно.") }
+        guard environment.beginOperation() else { return L("Предыдущая операция ещё выполняется.") }
+        defer { environment.endOperation() }
+        // Every exit after the gate ends a possible reveal (a no-op if nothing was revealed).
+        defer { environment.endReveal() }
+
+        let started = generation
+        let live = await environment.liveItems(bundleID: result.bundleID)
+        let candidateID = MenuPathMatching.resolve(result.item, among: live)
+        let resolved = candidateID.flatMap { environment.pid(for: $0) } != nil
+        let opened = await openOwnerMenu(candidateID, bundleID: result.bundleID, resolved: resolved,
+                                         hasIndexedMenu: hasIndexedMenu(result.bundleID, result.item), environment: environment)
+        guard case .success(let menu) = opened.result else {
+            if case .failure(let failure) = opened.result { return failure.message }
+            return L("Выполнение недоступно.")
+        }
+        switch await environment.perform(result.entry, in: menu) {
+        case .performed:
+            if generation == started { markExecuted(result) }
+            return L("Пункт выполнен.")
+        case .refused(let refreshed):
+            if generation == started { record(bundleID: result.bundleID, item: result.item, entries: refreshed) }
+            return L("Пункт изменился, индекс обновлён. Выберите пункт снова.")
+        case .itemNotFound:
+            return L("Значок изменился. Откройте его меню, чтобы обновить индекс.")
+        case .menuDidNotOpen:
+            return L("Меню значка не открылось. Ничего не нажато.")
+        case .unavailable(let message):
+            return message
+        }
+    }
+
+    /// Same as clicking the icon: opens its menu (or runs its action if it has none) and leaves it open;
+    /// the menu-open observer records it. For a shelf-hidden owner the reveal is kept until the menu closes,
+    /// so this returns only then.
+    func openMenu(of candidate: MenuBarScanner.Candidate) async -> String {
+        guard let environment, isExecutable(candidate.bundleID) else { return L("Выполнение недоступно.") }
+        guard environment.beginOperation() else { return L("Предыдущая операция ещё выполняется.") }
+        defer { environment.endOperation() }
+        defer { environment.endReveal() }
+
+        let resolved = environment.pid(for: candidate.id) == candidate.pid
+        let opened = await openOwnerMenu(candidate.id, bundleID: candidate.bundleID, resolved: resolved,
+                                         hasIndexedMenu: hasIndexedMenu(candidate.bundleID, candidate.identity), environment: environment)
+        switch opened.result {
+        case .success(let menu):
+            if opened.revealed { await environment.waitUntilClosed(menu) }
+            return L("Меню открыто.")
+        case .failure(let failure):
+            return failure.kind == .didNotOpen ? L("Меню не открылось.") : failure.message
+        }
+    }
+
+    private struct OpenFailure: Error {
+        enum Kind { case changed, section, reveal, didNotOpen, cancelled }
+        let kind: Kind
+        let message: String
+    }
+
+    /// Drives `MenuExecutionPolicy` until the owner's menu is open or the policy refuses.
+    private func openOwnerMenu(_ candidateID: UUID?, bundleID: String, resolved: Bool, hasIndexedMenu: Bool,
+                               environment: MenuExecutionEnvironment) async -> (result: Result<AXElementRef, OpenFailure>, revealed: Bool) {
+        var place = environment.hiddenPlace(bundleID: bundleID)
+        var revealed = false
+        var attempt = 0
+        var menu: AXElementRef?
+        while true {
+            guard !Task.isCancelled else { return (.failure(OpenFailure(kind: .cancelled, message: L("Операция отменена."))), revealed) }
+            let action = MenuExecutionPolicy.nextAction(resolved: resolved && candidateID != nil, hiddenIn: place,
+                                                        hasIndexedMenu: hasIndexedMenu, menuOpened: menu != nil, attempt: attempt)
+            switch action {
+            case .refuseChanged:
+                return (.failure(OpenFailure(kind: .changed, message: L("Значок изменился. Откройте его меню, чтобы обновить индекс."))), revealed)
+            case .refuseSection:
+                return (.failure(OpenFailure(kind: .section, message: L("Раскройте секцию строки меню и повторите."))), revealed)
+            case .reveal:
+                if let error = await environment.reveal(bundleID: bundleID) {
+                    return (.failure(OpenFailure(kind: .reveal, message: error)), revealed)
+                }
+                revealed = true
+                place = .visible
+            case .press, .forwardClick:
+                guard let candidateID else { return (.failure(OpenFailure(kind: .changed, message: L("Значок изменился. Откройте его меню, чтобы обновить индекс."))), revealed) }
+                attempt += 1
+                menu = await environment.waitForMenu(of: candidateID, after: action == .press ? .press : .forwardClick,
+                                                     timeout: .seconds(1))
+            case .perform:
+                guard let menu else { return (.failure(OpenFailure(kind: .didNotOpen, message: L("Меню значка не открылось. Ничего не нажато."))), revealed) }
+                return (.success(menu), revealed)
+            case .giveUp:
+                return (.failure(OpenFailure(kind: .didNotOpen, message: L("Меню значка не открылось. Ничего не нажато."))), revealed)
+            }
+        }
+    }
+
+    private func isExecutable(_ bundleID: String) -> Bool {
+        let current = settings()
+        return current.menuSearchEnabled && !current.menuIndexExcludedBundleIDs.contains(bundleID)
+    }
+
+    /// A menu of this item was observed: gates the synthetic-click fallback.
+    private func hasIndexedMenu(_ bundleID: String, _ item: MenuItemIdentity) -> Bool {
+        index.owners.contains { $0.bundleID == bundleID && Self.sameItem($0.item, item) && !$0.entries.isEmpty }
     }
 
     // MARK: Persistence

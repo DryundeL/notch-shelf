@@ -295,6 +295,14 @@ final class SettingsModel: ObservableObject {
         }
     }
 
+    /// Where a menu bar owner is hidden right now. A selected owner without a live shelf item (e.g.
+    /// relaunched, not rescanned yet) is reported as `.shelf`: `revealTemporarily` then refuses it.
+    func hiddenPlace(_ bundleID: String) -> HiddenPlace {
+        if hiddenCandidates.contains(where: { $0.bundleID == bundleID }) { return .shelf }
+        guard appliedSelection.contains(bundleID) else { return .visible }
+        return settings.menuBarSectionBundleIDs.contains(bundleID) ? .section : .shelf
+    }
+
     /// Hides the temporarily shown owner again. Safe to call after a reset: then it does nothing.
     func endTemporaryReveal() {
         guard revealedBundleID != nil else { return }

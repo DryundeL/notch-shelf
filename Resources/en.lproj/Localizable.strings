@@ -149,3 +149,15 @@
 "Очистить индекс" = "Clear index";
 "Список приложений появится после сканирования значков." = "The app list appears after scanning menu bar icons.";
 "Исключить из индекса:" = "Exclude from index:";
+"Выполнение недоступно." = "Execution is unavailable.";
+"Значок изменился. Откройте его меню, чтобы обновить индекс." = "The icon has changed. Open its menu to update the index.";
+"Раскройте секцию строки меню и повторите." = "Expand the menu bar section and try again.";
+"Пункт изменился, индекс обновлён. Выберите пункт снова." = "The item has changed; the index was updated. Choose the item again.";
+"Меню значка не открылось. Ничего не нажато." = "The icon's menu did not open. Nothing was pressed.";
+"Пункт выполнен." = "Item performed.";
+"Меню открыто." = "Menu opened.";
+"Меню не открылось." = "The menu did not open.";
+"Меню недоступно для чтения. Ничего не нажато." = "The menu could not be read. Nothing was pressed.";
+"Пункт нажат, но приложение не подтвердило выполнение." = "The item was pressed, but the app did not confirm it.";
+"Пункт не нажат: %@." = "The item was not pressed: %@.";
+"Пункт изменился, а меню не удалось перечитать. Откройте меню значка заново." = "The item has changed and the menu could not be re-read. Open the icon's menu again.";

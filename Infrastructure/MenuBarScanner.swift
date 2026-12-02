@@ -16,7 +16,7 @@ actor MenuBarScanner {
         let label: String
         var identity = MenuItemIdentity(axIdentifier: nil, position: 0, ownerItemCount: 1)
     }
-    private var elements: [UUID: AXUIElement] = [:]
+    private(set) var elements: [UUID: AXUIElement] = [:]
     private var candidates: [Candidate] = []
     private var menuActions: [UUID: (AXUIElement, String)] = [:]
 
@@ -267,7 +267,7 @@ extension MenuBarScanner {
         candidates.filter { $0.bundleID == bundleID }.map { LiveStatusItem(candidateID: $0.id, identity: $0.identity) }
     }
 
-    private func readIndexMenu(_ root: AXUIElement) -> [MenuEntry] {
+    func readIndexMenu(_ root: AXUIElement) -> [MenuEntry] {
         let deadline = ContinuousClock.now.advanced(by: .seconds(2))
         var remaining = MenuIndex.maxEntries
         return readMenu(root, depth: 0, remaining: &remaining, deadline: deadline, registerActions: false).entries

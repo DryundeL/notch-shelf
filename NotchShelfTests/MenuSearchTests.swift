@@ -1,3 +1,4 @@
+import ApplicationServices
 import XCTest
 @testable import NotchShelf
 
@@ -882,5 +883,218 @@ final class MenuExecutionPolicyTests: XCTestCase {
     func testOpenedMenuIsPerformed() {
         XCTAssertEqual(next(menuOpened: true, attempt: 1), .perform)
         XCTAssertEqual(next(menuOpened: true, attempt: 2), .perform)
+    }
+}
+
+@MainActor
+private final class FakeExecutionEnvironment: MenuExecutionEnvironment {
+    var busy = false
+    var live: [LiveStatusItem] = []
+    var pid: pid_t? = 42
+    var place: HiddenPlace = .visible
+    var revealError: String?
+    /// Triggers after which a menu "opens".
+    var opensOn: Set<MenuOpenTrigger> = [.press]
+    var outcome: MenuExecutionOutcome = .performed
+    let menu = AXElementRef(AXUIElementCreateApplication(getpid()))
+
+    private(set) var triggers: [MenuOpenTrigger] = []
+    private(set) var performed: [MenuIndexEntry] = []
+    private(set) var reveals: [String] = []
+    private(set) var endReveals = 0
+    private(set) var operations = 0
+    private(set) var operationEnds = 0
+    private(set) var closeWaits = 0
+
+    func beginOperation() -> Bool {
+        guard !busy else { return false }
+        operations += 1
+        return true
+    }
+    func endOperation() { operationEnds += 1 }
+    func liveItems(bundleID: String) async -> [LiveStatusItem] { live }
+    func pid(for candidateID: UUID) -> pid_t? { pid }
+    func hiddenPlace(bundleID: String) -> HiddenPlace { place }
+    func reveal(bundleID: String) async -> String? { reveals.append(bundleID); return revealError }
+    func endReveal() { endReveals += 1 }
+    func waitForMenu(of candidateID: UUID, after trigger: MenuOpenTrigger, timeout: Duration) async -> AXElementRef? {
+        triggers.append(trigger)
+        return opensOn.contains(trigger) ? menu : nil
+    }
+    func perform(_ entry: MenuIndexEntry, in menu: AXElementRef) async -> MenuExecutionOutcome {
+        performed.append(entry)
+        return outcome
+    }
+    func waitUntilClosed(_ menu: AXElementRef) async { closeWaits += 1 }
+}
+
+@MainActor
+final class MenuSearchControllerExecutionTests: XCTestCase {
+    private let t0 = Date(timeIntervalSince1970: 1_000)
+    private var settings = ShelfSettings.defaults
+    private let env = FakeExecutionEnvironment()
+    private let identity = MenuItemIdentity(axIdentifier: "x", position: 0, ownerItemCount: 1)
+    private let target = MenuIndexEntry(path: ["VPN", "Connect"], positions: [0, 0], enabled: true, checked: false)
+
+    private func makeController() -> MenuSearchController {
+        settings.menuSearchEnabled = true
+        let c = MenuSearchController(store: nil, source: FakeSnapshotSource(), settings: { [unowned self] in self.settings },
+                                     now: { [unowned self] in self.t0 }, appName: { _ in "Alpha" }, saveDelay: .zero)
+        c.environment = env
+        c.record(bundleID: "com.a", item: identity, entries: [target])
+        env.live = [LiveStatusItem(candidateID: UUID(), identity: identity)]
+        return c
+    }
+
+    private var result: MenuSearchResult { MenuSearchResult(bundleID: "com.a", item: identity, entry: target, score: 1) }
+
+    private func assertNothingPressed(file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertTrue(env.triggers.isEmpty, file: file, line: line)
+        XCTAssertTrue(env.performed.isEmpty, file: file, line: line)
+    }
+
+    func testUnresolvedDoesNotPress() async {
+        let c = makeController()
+        env.live = [LiveStatusItem(candidateID: UUID(), identity: MenuItemIdentity(axIdentifier: "other", position: 0, ownerItemCount: 1))]
+        let message = await c.execute(result)
+        XCTAssertEqual(message, L("Значок изменился. Откройте его меню, чтобы обновить индекс."))
+        assertNothingPressed()
+        XCTAssertEqual(env.endReveals, 1)
+        XCTAssertEqual(env.operationEnds, 1)
+    }
+
+    func testExitedOwnerDoesNotPress() async {
+        let c = makeController()
+        env.pid = nil
+        _ = await c.execute(result)
+        assertNothingPressed()
+    }
+
+    func testSectionHiddenRefusesWithoutPress() async {
+        let c = makeController()
+        env.place = .section
+        let message = await c.execute(result)
+        XCTAssertEqual(message, L("Раскройте секцию строки меню и повторите."))
+        assertNothingPressed()
+        XCTAssertTrue(env.reveals.isEmpty)
+        XCTAssertEqual(env.endReveals, 1)
+    }
+
+    func testRefusedOutcomeRecordsRefreshedEntries() async {
+        let c = makeController()
+        let renamed = MenuIndexEntry(path: ["VPN", "Disconnect"], positions: [0, 0], enabled: true, checked: false)
+        env.outcome = .refused(refreshed: [renamed])
+        let message = await c.execute(result)
+        XCTAssertEqual(message, L("Пункт изменился, индекс обновлён. Выберите пункт снова."))
+        XCTAssertEqual(c.index.owners.first?.entries, [renamed])
+        XCTAssertTrue(c.index.owners.first?.lastExecutedAt.isEmpty ?? false)
+        XCTAssertEqual(env.endReveals, 1)
+    }
+
+    func testPerformedMarksExecuted() async {
+        let c = makeController()
+        let message = await c.execute(result)
+        XCTAssertEqual(message, L("Пункт выполнен."))
+        XCTAssertEqual(env.triggers, [.press])
+        XCTAssertEqual(env.performed, [target])
+        XCTAssertEqual(c.index.owners.first?.lastExecutedAt[MenuIndexOwner.executionKey(target.path)], t0)
+        XCTAssertEqual(env.endReveals, 1)
+    }
+
+    func testShelfHiddenRevealsAndAlwaysEndsReveal() async {
+        let c = makeController()
+        env.place = .shelf
+        _ = await c.execute(result)
+        XCTAssertEqual(env.reveals, ["com.a"])
+        XCTAssertEqual(env.performed, [target])
+        XCTAssertEqual(env.endReveals, 1)
+
+        env.revealError = "nope"
+        let message = await c.execute(result)
+        XCTAssertEqual(message, "nope")
+        XCTAssertEqual(env.performed.count, 1)
+        XCTAssertEqual(env.endReveals, 2)
+    }
+
+    func testMenuDidNotOpenAfterForwardedAttempt() async {
+        let c = makeController()
+        env.opensOn = []
+        let message = await c.execute(result)
+        XCTAssertEqual(message, L("Меню значка не открылось. Ничего не нажато."))
+        XCTAssertEqual(env.triggers, [.press, .forwardClick])
+        XCTAssertTrue(env.performed.isEmpty)
+        XCTAssertEqual(env.endReveals, 1)
+    }
+
+    func testForwardedClickOpensMenu() async {
+        let c = makeController()
+        env.opensOn = [.forwardClick]
+        _ = await c.execute(result)
+        XCTAssertEqual(env.triggers, [.press, .forwardClick])
+        XCTAssertEqual(env.performed, [target])
+    }
+
+    func testUnavailableOutcomeIsReportedWithoutRecording() async {
+        let c = makeController()
+        env.outcome = .unavailable("gone")
+        let message = await c.execute(result)
+        XCTAssertEqual(message, "gone")
+        XCTAssertEqual(c.index.owners.first?.entries, [target])
+        XCTAssertTrue(c.index.owners.first?.lastExecutedAt.isEmpty ?? false)
+    }
+
+    func testBusyRefusesEverything() async {
+        let c = makeController()
+        env.busy = true
+        let message = await c.execute(result)
+        XCTAssertEqual(message, L("Предыдущая операция ещё выполняется."))
+        assertNothingPressed()
+        XCTAssertEqual(env.endReveals, 0)
+    }
+
+    func testDisabledSearchRefuses() async {
+        let c = makeController()
+        settings.menuSearchEnabled = false
+        _ = await c.execute(result)
+        assertNothingPressed()
+    }
+
+    func testOpenMenuPressesWithoutPerforming() async {
+        let c = makeController()
+        let candidate = MenuBarScanner.Candidate(id: UUID(), pid: 42, bundleID: "com.b", label: "B")
+        let message = await c.openMenu(of: candidate)
+        XCTAssertEqual(message, L("Меню открыто."))
+        XCTAssertEqual(env.triggers, [.press])
+        XCTAssertTrue(env.performed.isEmpty)
+        XCTAssertEqual(env.closeWaits, 0)
+        XCTAssertEqual(env.endReveals, 1)
+    }
+
+    func testOpenMenuUnindexedHasNoForwardFallback() async {
+        let c = makeController()
+        env.opensOn = []
+        let candidate = MenuBarScanner.Candidate(id: UUID(), pid: 42, bundleID: "com.b", label: "B")
+        let message = await c.openMenu(of: candidate)
+        XCTAssertEqual(message, L("Меню не открылось."))
+        XCTAssertEqual(env.triggers, [.press])
+    }
+
+    func testOpenMenuKeepsRevealUntilMenuCloses() async {
+        let c = makeController()
+        env.place = .shelf
+        let candidate = MenuBarScanner.Candidate(id: UUID(), pid: 42, bundleID: "com.b", label: "B")
+        _ = await c.openMenu(of: candidate)
+        XCTAssertEqual(env.reveals, ["com.b"])
+        XCTAssertEqual(env.closeWaits, 1)
+        XCTAssertEqual(env.endReveals, 1)
+    }
+
+    func testOpenMenuSectionRefuses() async {
+        let c = makeController()
+        env.place = .section
+        let candidate = MenuBarScanner.Candidate(id: UUID(), pid: 42, bundleID: "com.b", label: "B")
+        let message = await c.openMenu(of: candidate)
+        XCTAssertEqual(message, L("Раскройте секцию строки меню и повторите."))
+        XCTAssertTrue(env.triggers.isEmpty)
     }
 }

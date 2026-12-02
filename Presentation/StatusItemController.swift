@@ -36,6 +36,13 @@ final class StatusItemController: NSObject, NSWindowDelegate, NSMenuDelegate {
     private var applicationObservation: NSKeyValueObservation?
     private var inventoryRefreshTask: Task<Void, Never>?
     private var knownProcessIDs: Set<pid_t> = []
+    /// Assigned by the menu-search wiring, which must also feed every `onMenuOpened` delivery to
+    /// `menuDidOpen(pid:menu:)`. nil = an opened menu cannot be confirmed, so execution presses nothing.
+    var menuOpenObserver: MenuOpenObserver?
+    private var menuOpenWaiter: MenuOpenWaiter?
+    /// Placeholder stored in `pressTask` while a menu-search operation runs, so every existing
+    /// `pressTask == nil` guard (shelf clicks, scans, drags, selection) also sees that operation.
+    private var menuSearchOperation: Task<Void, Never>?
     private func applySelection(saveSelection: Bool = true) {
         guard let model = settingsModel, !model.visibilityBusy, scanTask == nil, pressTask == nil else { return }
         model.applyHiddenApplications(saveSelection: saveSelection)
@@ -361,26 +368,10 @@ final class StatusItemController: NSObject, NSWindowDelegate, NSMenuDelegate {
         }
         if let revealError { return revealError }
         let pid = candidate.pid
-        // The menu bar lays the item out asynchronously; require the same window twice in a row.
-        var target: (frame: CGRect, window: StatusItemClickPolicy.WindowInfo)?
-        var previous: StatusItemClickPolicy.WindowInfo?
-        for _ in 0..<16 {
-            do { try await Task.sleep(for: .milliseconds(50)) } catch { return nil }
-            guard model.revealedBundleID == candidate.bundleID else { return L("Операция отменена.") }
-            guard let frame = await scanner.itemFrame(candidate.id),
-                  let window = StatusItemClickPolicy.statusWindow(for: frame, pid: pid, windows: clickForwarder.windows()) else {
-                previous = nil; continue
-            }
-            if window == previous { target = (frame, window); break }
-            previous = window
-        }
-        guard let target else { return L("Значок не появился в строке меню. Возможно, ему не хватает места рядом с вырезом.") }
         let baseline: Set<CGWindowID>
-        switch clickForwarder.click(itemFrame: target.frame, window: target.window, click: click) {
+        switch await sendForwardedClick(candidate, click: click, model: model, requireReveal: true) {
         case .success(let value): baseline = value
-        case .failure(.noPostEventAccess): return L("macOS не разрешила отправку событий. Проверьте доступ Accessibility.")
-        case .failure(.notVisible): return L("Значок оказался за вырезом или вне строки меню; клик не отправлен.")
-        case .failure(.eventCreation): return L("Не удалось создать событие клика.")
+        case .failure(let failure): return failure.message
         }
         // Polling window metadata is cheap and runs only while this one interaction lasts.
         let clock = ContinuousClock(), start = clock.now
@@ -394,6 +385,38 @@ final class StatusItemController: NSObject, NSWindowDelegate, NSMenuDelegate {
             if !extra.isEmpty { opened = true }
             else if opened || elapsed > .milliseconds(1500) { return nil }
             if elapsed > .seconds(600) { return nil }
+        }
+    }
+
+    /// `message` nil = cancelled silently.
+    private struct ForwardFailure: Error { let message: String? }
+
+    /// Waits for a stable layout of the item and sends one synthetic click. Does not reveal and does not
+    /// end a reveal: the caller owns it. `requireReveal`: abort if the owner's temporary reveal was reset.
+    private func sendForwardedClick(_ candidate: MenuBarScanner.Candidate, click: ShelfItemClick, model: SettingsModel,
+                                    requireReveal: Bool) async -> Result<Set<CGWindowID>, ForwardFailure> {
+        let pid = candidate.pid
+        // The menu bar lays the item out asynchronously; require the same window twice in a row.
+        var target: (frame: CGRect, window: StatusItemClickPolicy.WindowInfo)?
+        var previous: StatusItemClickPolicy.WindowInfo?
+        for _ in 0..<16 {
+            do { try await Task.sleep(for: .milliseconds(50)) } catch { return .failure(ForwardFailure(message: nil)) }
+            if requireReveal {
+                guard model.revealedBundleID == candidate.bundleID else { return .failure(ForwardFailure(message: L("Операция отменена."))) }
+            }
+            guard let frame = await scanner.itemFrame(candidate.id),
+                  let window = StatusItemClickPolicy.statusWindow(for: frame, pid: pid, windows: clickForwarder.windows()) else {
+                previous = nil; continue
+            }
+            if window == previous { target = (frame, window); break }
+            previous = window
+        }
+        guard let target else { return .failure(ForwardFailure(message: L("Значок не появился в строке меню. Возможно, ему не хватает места рядом с вырезом."))) }
+        switch clickForwarder.click(itemFrame: target.frame, window: target.window, click: click) {
+        case .success(let value): return .success(value)
+        case .failure(.noPostEventAccess): return .failure(ForwardFailure(message: L("macOS не разрешила отправку событий. Проверьте доступ Accessibility.")))
+        case .failure(.notVisible): return .failure(ForwardFailure(message: L("Значок оказался за вырезом или вне строки меню; клик не отправлен.")))
+        case .failure(.eventCreation): return .failure(ForwardFailure(message: L("Не удалось создать событие клика.")))
         }
     }
 
@@ -620,5 +643,115 @@ final class StatusItemController: NSObject, NSWindowDelegate, NSMenuDelegate {
         }
         sectionMarkers.removeAll()
         NSStatusBar.system.removeStatusItem(statusItem)
+    }
+}
+
+/// One-shot wait for the next menu opened by `pid`; resumed at most once.
+@MainActor
+private final class MenuOpenWaiter {
+    let pid: pid_t
+    private var menu: AXElementRef?
+    private var continuation: CheckedContinuation<AXElementRef?, Never>?
+
+    init(pid: pid_t) { self.pid = pid }
+
+    func deliver(_ opened: AXElementRef) {
+        guard menu == nil else { return }
+        menu = opened
+        continuation?.resume(returning: opened)
+        continuation = nil
+    }
+
+    /// A menu delivered before the call (e.g. while the press was in flight) is returned at once.
+    func wait(timeout: Duration) async -> AXElementRef? {
+        if let menu { return menu }
+        return await withCheckedContinuation { continuation in
+            self.continuation = continuation
+            Task { @MainActor in
+                try? await Task.sleep(for: timeout)
+                self.timeOut()
+            }
+        }
+    }
+
+    private func timeOut() {
+        continuation?.resume(returning: nil)
+        continuation = nil
+    }
+}
+
+extension StatusItemController: MenuExecutionEnvironment {
+    /// Feed for `MenuOpenObserver.onMenuOpened`; only the armed waiter for that pid consumes it.
+    func menuDidOpen(pid: pid_t, menu: AXUIElement) {
+        guard let waiter = menuOpenWaiter, waiter.pid == pid else { return }
+        waiter.deliver(AXElementRef(menu))
+    }
+
+    func beginOperation() -> Bool {
+        guard pressTask == nil, scanTask == nil, dropTask == nil, settingsModel?.visibilityBusy != true else { return false }
+        let token = Task<Void, Never> {}
+        menuSearchOperation = token
+        pressTask = token
+        return true
+    }
+
+    func endOperation() {
+        if let token = menuSearchOperation, pressTask == token { pressTask = nil }
+        menuSearchOperation = nil
+    }
+
+    func liveItems(bundleID: String) async -> [LiveStatusItem] { await scanner.liveItems(bundleID: bundleID) }
+
+    func pid(for candidateID: UUID) -> pid_t? {
+        guard let candidate = candidates.first(where: { $0.id == candidateID }),
+              let app = NSRunningApplication(processIdentifier: candidate.pid), !app.isTerminated else { return nil }
+        let bundleID = app.bundleIdentifier ?? "\(MenuIndex.pidPrefix)\(candidate.pid)"
+        return bundleID == candidate.bundleID ? candidate.pid : nil
+    }
+
+    func hiddenPlace(bundleID: String) -> HiddenPlace { settingsModel?.hiddenPlace(bundleID) ?? .visible }
+
+    func reveal(bundleID: String) async -> String? {
+        guard let model = settingsModel else { return L("Выполнение недоступно.") }
+        return await withCheckedContinuation { continuation in
+            model.revealTemporarily(bundleID) { continuation.resume(returning: $0) }
+        }
+    }
+
+    func endReveal() { settingsModel?.endTemporaryReveal() }
+
+    func waitForMenu(of candidateID: UUID, after trigger: MenuOpenTrigger, timeout: Duration) async -> AXElementRef? {
+        guard menuOpenObserver != nil, let model = settingsModel,
+              let candidate = candidates.first(where: { $0.id == candidateID }),
+              pid(for: candidateID) == candidate.pid else { return nil }
+        // Armed before the trigger: the notification may arrive while the press is still in flight.
+        let waiter = MenuOpenWaiter(pid: candidate.pid)
+        menuOpenWaiter = waiter
+        defer { if menuOpenWaiter === waiter { menuOpenWaiter = nil } }
+        let sent: Bool
+        switch trigger {
+        case .press:
+            sent = await scanner.pressStatusItem(candidateID)
+        case .forwardClick:
+            let revealed = model.revealedBundleID == candidate.bundleID
+            if case .success = await sendForwardedClick(candidate, click: ShelfItemClick(), model: model, requireReveal: revealed) {
+                sent = true
+            } else {
+                sent = false
+            }
+        }
+        guard sent, !Task.isCancelled, let menu = await waiter.wait(timeout: timeout) else { return nil }
+        return await scanner.isMenu(menu, of: candidateID) ? menu : nil
+    }
+
+    func perform(_ entry: MenuIndexEntry, in menu: AXElementRef) async -> MenuExecutionOutcome {
+        await scanner.perform(entry, in: menu)
+    }
+
+    func waitUntilClosed(_ menu: AXElementRef) async {
+        let clock = ContinuousClock(), start = clock.now
+        while await scanner.isOpen(menu), clock.now - start < .seconds(600) {
+            do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+        }
     }
 }
