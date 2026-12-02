@@ -490,4 +490,17 @@ final class MenuSnapshotIndexTests: XCTestCase {
         for level in stride(from: 5, through: 1, by: -1) { ok = entry("L\(level)", position: 0, children: [ok]) }
         XCTAssertEqual(MenuBarScanner.indexEntries(from: [ok]).first?.path.count, 6)
     }
+
+    func testTruncatedParentIsNotIndexedAsLeaf() {
+        var cut = entry("Cut", position: 0)
+        cut.truncated = true
+        let result = MenuBarScanner.indexEntries(from: [cut, entry("Ok", position: 1)])
+        XCTAssertEqual(result.map(\.path), [["Ok"]])
+    }
+
+    func testLevelTrustworthiness() {
+        XCTAssertTrue(MenuBarScanner.isTrustworthyLevel(roles: []))
+        XCTAssertTrue(MenuBarScanner.isTrustworthyLevel(roles: [kAXMenuItemRole, "AXMenu", ""]))
+        XCTAssertFalse(MenuBarScanner.isTrustworthyLevel(roles: [kAXMenuItemRole, nil, kAXMenuItemRole]))
+    }
 }

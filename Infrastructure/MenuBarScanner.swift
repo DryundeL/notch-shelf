@@ -196,23 +196,38 @@ extension MenuBarScanner {
         /// `MenuBarScanner.menuItemChildren(of:)` and passed to `MenuPathMatching.step`, where a child's
         /// position is its index. Intermediate `AXMenu` elements are flattened into the parent's list,
         /// but positions are counted inside that `AXMenu`, not across the flattening.
+        ///
+        /// Caveat: several sibling `AXMenu`s, or an `AXMenu` mixed with direct `AXMenuItem`s, are flattened
+        /// and can produce overlapping positions. Task 9 matches inside a single `AXMenu`.
         var position: Int = 0
+        /// The item has a submenu that was not read (depth/budget limit or an untrustworthy level).
+        /// Such an item is not a leaf and is never indexed.
+        var truncated: Bool = false
+    }
+
+    /// A menu level is trustworthy only if the role of every element child was read: a failed read
+    /// would silently shift the positions of the following items. `nil` = the role read failed.
+    nonisolated static func isTrustworthyLevel(roles: [String?]) -> Bool {
+        roles.allSatisfy { $0 != nil }
     }
 
     /// `AXMenuItem` children of an `AXMenu` element in AX order (separators included): the list that
     /// `MenuEntry.position` indexes into. For a status item, pass its `AXMenu` child.
-    nonisolated static func menuItemChildren(of menu: AXUIElement) -> [AXUIElement] {
+    /// Returns nil if the children or the role of any child could not be read: the list would be
+    /// untrustworthy (shifted positions), so the caller must refuse.
+    nonisolated static func menuItemChildren(of menu: AXUIElement) -> [AXUIElement]? {
         var value: CFArray?
         guard AXUIElementCopyAttributeValues(menu, kAXChildrenAttribute as CFString, 0, 512, &value) == .success,
-              let children = value as? [AnyObject] else { return [] }
-        return children.compactMap { object -> AXUIElement? in
-            guard CFGetTypeID(object) == AXUIElementGetTypeID() else { return nil }
-            let element = unsafeDowncast(object, to: AXUIElement.self)
+              let children = value as? [AnyObject] else { return nil }
+        let elements = children.filter { CFGetTypeID($0) == AXUIElementGetTypeID() }
+            .map { unsafeDowncast($0, to: AXUIElement.self) }
+        let roles: [String?] = elements.map { element in
             var role: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) == .success,
-                  role as? String == kAXMenuItemRole else { return nil }
-            return element
+            guard AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) == .success else { return nil }
+            return role as? String ?? ""
         }
+        guard isTrustworthyLevel(roles: roles) else { return nil }
+        return zip(elements, roles).compactMap { $1 == kAXMenuItemRole ? $0 : nil }
     }
 
     /// Leaves only (no children, not a separator, non-empty title), enabled or not; at most
@@ -225,7 +240,7 @@ extension MenuBarScanner {
                 guard path.count < MenuIndex.maxDepth else { return }
                 let nodePath = path + [node.title], nodePositions = positions + [node.position]
                 if node.children.isEmpty {
-                    guard !node.separator, !node.title.isEmpty else { continue }
+                    guard !node.separator, !node.truncated, !node.title.isEmpty else { continue }
                     result.append(MenuIndexEntry(path: nodePath, positions: nodePositions, enabled: node.enabled, checked: node.checked))
                 } else {
                     walk(node.children, path: nodePath, positions: nodePositions)
@@ -272,6 +287,16 @@ extension MenuBarScanner {
         var value: CFArray?
         guard AXUIElementCopyAttributeValues(root, kAXChildrenAttribute as CFString, 0, min(remaining, 128), &value) == .success,
               let children = value as? [AnyObject] else { return [] }
+        if !registerActions {
+            // Index mode: an unreadable role could shift positions, so the whole level is dropped.
+            let roles: [String?] = children.compactMap { object -> String?? in
+                guard CFGetTypeID(object) == AXUIElementGetTypeID() else { return nil }
+                var role: CFTypeRef?
+                let ok = AXUIElementCopyAttributeValue(unsafeDowncast(object, to: AXUIElement.self), kAXRoleAttribute as CFString, &role) == .success
+                return .some(ok ? (role as? String ?? "") : nil)
+            }
+            guard Self.isTrustworthyLevel(roles: roles) else { return [] }
+        }
         var result: [MenuEntry] = []
         var itemIndex = 0
         for object in children {
@@ -300,13 +325,20 @@ extension MenuBarScanner {
             var mark: CFTypeRef?
             _ = AXUIElementCopyAttributeValue(child, "AXMenuItemMarkChar" as CFString, &mark)
             let nested = readMenu(child, depth: depth + 1, remaining: &remaining, deadline: deadline, registerActions: registerActions)
+            var truncated = false
+            if !registerActions && nested.isEmpty {
+                // Submenu not read (limits or untrustworthy level) or unreadable: not a leaf.
+                var sub: CFArray?
+                let subError = AXUIElementCopyAttributeValues(child, kAXChildrenAttribute as CFString, 0, 1, &sub)
+                truncated = subError != .success || !((sub as? [AnyObject]) ?? []).isEmpty
+            }
             var actions: CFArray?
             _ = AXUIElementCopyActionNames(child, &actions)
             let actionable = enabled && (actions as? [String] ?? []).contains(kAXPressAction)
             let token = registerActions && actionable && !title.isEmpty ? UUID() : nil
             if let token { menuActions[token] = (child, rawTitle) }
             result.append(MenuEntry(actionID: token, title: title, enabled: enabled && (actionable || !nested.isEmpty),
-                checked: !(mark as? String ?? "").isEmpty, separator: title.isEmpty && nested.isEmpty, children: nested, position: position))
+                checked: !(mark as? String ?? "").isEmpty, separator: title.isEmpty && nested.isEmpty, children: nested, position: position, truncated: truncated))
         }
         return result
     }
