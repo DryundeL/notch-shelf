@@ -441,3 +441,53 @@ final class MenuSearchSettingsTests: XCTestCase {
         XCTAssertTrue(settings.isValid)
     }
 }
+
+final class MenuSnapshotIndexTests: XCTestCase {
+    private func entry(_ title: String, position: Int, enabled: Bool = true, checked: Bool = false,
+                       separator: Bool = false, children: [MenuBarScanner.MenuEntry] = []) -> MenuBarScanner.MenuEntry {
+        MenuBarScanner.MenuEntry(actionID: nil, title: title, enabled: enabled, checked: checked,
+                                 separator: separator, children: children, position: position)
+    }
+
+    func testNestedLeavesBecomePaths() {
+        let doc = entry("Doc", position: 2, checked: true)
+        let recent = entry("Recent", position: 1, children: [doc])
+        let file = entry("File", position: 0, children: [recent])
+        let result = MenuBarScanner.indexEntries(from: [file])
+        XCTAssertEqual(result, [MenuIndexEntry(path: ["File", "Recent", "Doc"], positions: [0, 1, 2], enabled: true, checked: true)])
+    }
+
+    func testDisabledLeafIsKeptWithEnabledFlag() {
+        let result = MenuBarScanner.indexEntries(from: [entry("Off", position: 3, enabled: false)])
+        XCTAssertEqual(result.count, 1)
+        XCTAssertFalse(result[0].enabled)
+        XCTAssertEqual(result[0].positions, [3])
+    }
+
+    func testSeparatorsAndEmptyTitlesSkipped() {
+        let result = MenuBarScanner.indexEntries(from: [
+            entry("A", position: 0),
+            entry("", position: 1, separator: true),
+            entry("", position: 2),
+            entry("B", position: 3)
+        ])
+        XCTAssertEqual(result.map(\.path), [["A"], ["B"]])
+        XCTAssertEqual(result.map(\.positions), [[0], [3]])
+    }
+
+    func testEntryLimit() {
+        let leaves = (0..<200).map { entry("Item \($0)", position: $0) }
+        let result = MenuBarScanner.indexEntries(from: leaves)
+        XCTAssertEqual(result.count, MenuIndex.maxEntries)
+        XCTAssertEqual(result.first?.path, ["Item 0"])
+    }
+
+    func testDepthLimit() {
+        var node = entry("L7", position: 0)
+        for level in stride(from: 6, through: 1, by: -1) { node = entry("L\(level)", position: 0, children: [node]) }
+        XCTAssertTrue(MenuBarScanner.indexEntries(from: [node]).isEmpty)
+        var ok = entry("L6", position: 0)
+        for level in stride(from: 5, through: 1, by: -1) { ok = entry("L\(level)", position: 0, children: [ok]) }
+        XCTAssertEqual(MenuBarScanner.indexEntries(from: [ok]).first?.path.count, 6)
+    }
+}
