@@ -503,4 +503,19 @@ final class MenuSnapshotIndexTests: XCTestCase {
         XCTAssertTrue(MenuBarScanner.isTrustworthyLevel(roles: [kAXMenuItemRole, "AXMenu", ""]))
         XCTAssertFalse(MenuBarScanner.isTrustworthyLevel(roles: [kAXMenuItemRole, nil, kAXMenuItemRole]))
     }
+
+    func testIsTruncatedDecision() {
+        func t(_ e: AXError, _ n: Int, cut: Bool = false, produced: Bool = false) -> Bool {
+            MenuBarScanner.isTruncated(childrenError: e, childCount: n, cut: cut, producedEntries: produced)
+        }
+        XCTAssertFalse(t(.noValue, 0))
+        XCTAssertFalse(t(.attributeUnsupported, 0))
+        XCTAssertFalse(t(.success, 0))
+        XCTAssertTrue(t(.success, 2))
+        XCTAssertFalse(t(.success, 2, produced: true))
+        XCTAssertTrue(t(.cannotComplete, 0))
+        XCTAssertTrue(t(.failure, 0))
+        XCTAssertTrue(t(.success, 0, cut: true))
+        XCTAssertTrue(t(.noValue, 0, cut: true))
+    }
 }

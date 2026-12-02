@@ -270,7 +270,7 @@ extension MenuBarScanner {
     private func readIndexMenu(_ root: AXUIElement) -> [MenuEntry] {
         let deadline = ContinuousClock.now.advanced(by: .seconds(2))
         var remaining = MenuIndex.maxEntries
-        return readMenu(root, depth: 0, remaining: &remaining, deadline: deadline, registerActions: false)
+        return readMenu(root, depth: 0, remaining: &remaining, deadline: deadline, registerActions: false).entries
     }
 
     /// Reads only the selected item's exposed menu. Never opens it at the old location.
@@ -279,36 +279,71 @@ extension MenuBarScanner {
         guard AXIsProcessTrusted(), let element = elements[id], !Task.isCancelled else { return [] }
         let deadline = ContinuousClock.now.advanced(by: .seconds(2))
         var remaining = 128
-        return readMenu(element, depth: 0, remaining: &remaining, deadline: deadline, registerActions: true)
+        return readMenu(element, depth: 0, remaining: &remaining, deadline: deadline, registerActions: true).entries
     }
 
-    private func readMenu(_ root: AXUIElement, depth: Int, remaining: inout Int, deadline: ContinuousClock.Instant, registerActions: Bool) -> [MenuEntry] {
-        guard depth < 6, remaining > 0, ContinuousClock.now < deadline, !Task.isCancelled else { return [] }
+    /// Result of reading one level. `cut` = the level was not (fully) read because of the depth limit,
+    /// `remaining` budget, deadline, cancellation or an untrusted level; `childrenError`/`childCount`
+    /// describe this element's own kAXChildren read, so callers need no separate probe.
+    private struct Level {
+        var entries: [MenuEntry] = []
+        var cut = false
+        var childrenError: AXError = .success
+        var childCount = 0
+    }
+
+    /// An item is not a leaf (must not be indexed) if its submenu was cut, or children exist but no
+    /// entries came out of them. `.noValue`/`.attributeUnsupported` mean "no submenu" (a real leaf);
+    /// any other error means the answer is unknown and is treated as truncated.
+    nonisolated static func isTruncated(childrenError: AXError, childCount: Int, cut: Bool, producedEntries: Bool) -> Bool {
+        if cut { return true }
+        switch childrenError {
+        case .noValue, .attributeUnsupported: return false
+        case .success: return childCount > 0 && !producedEntries
+        default: return true
+        }
+    }
+
+    private func readMenu(_ root: AXUIElement, depth: Int, remaining: inout Int, deadline: ContinuousClock.Instant, registerActions: Bool) -> Level {
+        guard depth < 6, remaining > 0, ContinuousClock.now < deadline, !Task.isCancelled else { return Level(cut: true) }
         var value: CFArray?
-        guard AXUIElementCopyAttributeValues(root, kAXChildrenAttribute as CFString, 0, min(remaining, 128), &value) == .success,
-              let children = value as? [AnyObject] else { return [] }
+        let childrenError = AXUIElementCopyAttributeValues(root, kAXChildrenAttribute as CFString, 0, min(remaining, 128), &value)
+        guard childrenError == .success, let children = value as? [AnyObject] else {
+            return Level(childrenError: childrenError == .success ? .failure : childrenError)
+        }
+        var level = Level(childCount: children.count)
+        // Index mode: roles are read once, here. An unreadable role (or a tripped deadline) could shift
+        // positions, so the whole level is dropped.
+        var roles: [String?] = []
         if !registerActions {
-            // Index mode: an unreadable role could shift positions, so the whole level is dropped.
-            let roles: [String?] = children.compactMap { object -> String?? in
-                guard CFGetTypeID(object) == AXUIElementGetTypeID() else { return nil }
+            for object in children where CFGetTypeID(object) == AXUIElementGetTypeID() {
+                guard ContinuousClock.now < deadline, !Task.isCancelled else { return Level(cut: true) }
                 var role: CFTypeRef?
                 let ok = AXUIElementCopyAttributeValue(unsafeDowncast(object, to: AXUIElement.self), kAXRoleAttribute as CFString, &role) == .success
-                return .some(ok ? (role as? String ?? "") : nil)
+                roles.append(ok ? (role as? String ?? "") : nil)
             }
-            guard Self.isTrustworthyLevel(roles: roles) else { return [] }
+            guard Self.isTrustworthyLevel(roles: roles) else { return Level(cut: true, childCount: children.count) }
         }
-        var result: [MenuEntry] = []
-        var itemIndex = 0
+        var itemIndex = 0, elementIndex = 0
         for object in children {
             guard CFGetTypeID(object) == AXUIElementGetTypeID() else { continue }
             let child = unsafeDowncast(object, to: AXUIElement.self)
-            guard remaining > 0, ContinuousClock.now < deadline, !Task.isCancelled else { break }
+            let prepassRole = registerActions ? nil : roles[elementIndex]
+            elementIndex += 1
+            guard remaining > 0, ContinuousClock.now < deadline, !Task.isCancelled else { level.cut = true; break }
             remaining -= 1
-            var roleValue: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(child, kAXRoleAttribute as CFString, &roleValue) == .success else { continue }
-            let role = roleValue as? String
+            let role: String?
+            if registerActions {
+                var roleValue: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(child, kAXRoleAttribute as CFString, &roleValue) == .success else { continue }
+                role = roleValue as? String
+            } else {
+                role = prepassRole
+            }
             if role == kAXMenuRole {
-                result += readMenu(child, depth: depth + 1, remaining: &remaining, deadline: deadline, registerActions: registerActions)
+                let sub = readMenu(child, depth: depth + 1, remaining: &remaining, deadline: deadline, registerActions: registerActions)
+                level.entries += sub.entries
+                level.cut = level.cut || sub.cut
                 continue
             }
             guard role == kAXMenuItemRole else { continue }
@@ -324,23 +359,19 @@ extension MenuBarScanner {
             let enabled = enabledValue as? Bool ?? false
             var mark: CFTypeRef?
             _ = AXUIElementCopyAttributeValue(child, "AXMenuItemMarkChar" as CFString, &mark)
-            let nested = readMenu(child, depth: depth + 1, remaining: &remaining, deadline: deadline, registerActions: registerActions)
-            var truncated = false
-            if !registerActions && nested.isEmpty {
-                // Submenu not read (limits or untrustworthy level) or unreadable: not a leaf.
-                var sub: CFArray?
-                let subError = AXUIElementCopyAttributeValues(child, kAXChildrenAttribute as CFString, 0, 1, &sub)
-                truncated = subError != .success || !((sub as? [AnyObject]) ?? []).isEmpty
-            }
+            let nestedLevel = readMenu(child, depth: depth + 1, remaining: &remaining, deadline: deadline, registerActions: registerActions)
+            let nested = nestedLevel.entries
+            let truncated = !registerActions && Self.isTruncated(childrenError: nestedLevel.childrenError, childCount: nestedLevel.childCount,
+                                                                 cut: nestedLevel.cut, producedEntries: !nested.isEmpty)
             var actions: CFArray?
             _ = AXUIElementCopyActionNames(child, &actions)
             let actionable = enabled && (actions as? [String] ?? []).contains(kAXPressAction)
             let token = registerActions && actionable && !title.isEmpty ? UUID() : nil
             if let token { menuActions[token] = (child, rawTitle) }
-            result.append(MenuEntry(actionID: token, title: title, enabled: enabled && (actionable || !nested.isEmpty),
+            level.entries.append(MenuEntry(actionID: token, title: title, enabled: enabled && (actionable || !nested.isEmpty),
                 checked: !(mark as? String ?? "").isEmpty, separator: title.isEmpty && nested.isEmpty, children: nested, position: position, truncated: truncated))
         }
-        return result
+        return level
     }
 
     func performMenuAction(_ id: UUID) -> String {
