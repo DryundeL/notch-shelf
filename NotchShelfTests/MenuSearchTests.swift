@@ -519,3 +519,18 @@ final class MenuSnapshotIndexTests: XCTestCase {
         XCTAssertTrue(t(.noValue, 0, cut: true))
     }
 }
+
+@MainActor
+final class GlobalHotKeyTests: XCTestCase {
+    func testDisplayString() {
+        XCTAssertEqual(GlobalHotKey.displayString(HotKey(keyCode: 49, carbonModifiers: 0x1000 | 0x0800)), "⌃⌥Space")
+        XCTAssertEqual(GlobalHotKey.displayString(HotKey(keyCode: 0, carbonModifiers: 0x0100 | 0x0200)), "⇧⌘A")
+    }
+
+    func testInvalidHotKeyRejectedWithoutRegistration() {
+        let hotKey = GlobalHotKey()
+        XCTAssertThrowsError(try hotKey.register(HotKey(keyCode: 49, carbonModifiers: 0))) {
+            guard case .failed = $0 as? GlobalHotKey.RegistrationError else { return XCTFail("expected .failed, got \($0)") }
+        }
+    }
+}
