@@ -534,3 +534,254 @@ final class GlobalHotKeyTests: XCTestCase {
         }
     }
 }
+
+private final class FakeMenuIndexStore: MenuIndexStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _saves: [MenuIndex] = []
+    private var _deletes = 0
+    var loadResult: Result<MenuIndex, MenuIndexStoreError> = .success(.empty)
+    var saveError: MenuIndexStoreError?
+
+    var saves: [MenuIndex] { lock.lock(); defer { lock.unlock() }; return _saves }
+    var deletes: Int { lock.lock(); defer { lock.unlock() }; return _deletes }
+
+    func load() throws -> MenuIndex { try loadResult.get() }
+    func save(_ index: MenuIndex) throws {
+        lock.lock(); defer { lock.unlock() }
+        if let saveError { throw saveError }
+        _saves.append(index)
+    }
+    func delete() throws { lock.lock(); _deletes += 1; lock.unlock() }
+}
+
+@MainActor
+private final class FakeSnapshotSource: MenuSnapshotSource {
+    var list: [MenuBarScanner.Candidate] = []
+    var snapshots: [UUID: [MenuIndexEntry]] = [:]
+    func candidates() async -> [MenuBarScanner.Candidate] { list }
+    func indexSnapshot(_ id: UUID) async -> [MenuIndexEntry] { snapshots[id] ?? [] }
+}
+
+@MainActor
+final class MenuSearchControllerTests: XCTestCase {
+    private let t0 = Date(timeIntervalSince1970: 1_000)
+    private var store = FakeMenuIndexStore()
+    private var source = FakeSnapshotSource()
+    private var settings = ShelfSettings.defaults
+
+    private func makeController(store: FakeMenuIndexStore? = nil) -> MenuSearchController {
+        MenuSearchController(store: store ?? self.store, source: source, settings: { [unowned self] in self.settings },
+                             now: { [unowned self] in self.t0 }, appName: { $0 == "com.a" ? "Alpha" : nil },
+                             saveDelay: .zero)
+    }
+
+    private func entry(_ path: [String], enabled: Bool = true) -> MenuIndexEntry {
+        MenuIndexEntry(path: path, positions: Array(0..<path.count), enabled: enabled, checked: false)
+    }
+
+    private func item(_ position: Int = 0, ax: String? = nil, count: Int = 2) -> MenuItemIdentity {
+        MenuItemIdentity(axIdentifier: ax, position: position, ownerItemCount: count)
+    }
+
+    func testRecordReplacesOwnerAndSavesPersistable() {
+        let c = makeController()
+        c.record(bundleID: "com.a", item: item(), entries: [entry(["File", "Open"])])
+        c.record(bundleID: "com.a", item: item(), entries: [entry(["File", "Close"])])
+        c.record(bundleID: "pid:42", item: item(1), entries: [entry(["Foo"])])
+        c.flushPendingSave()
+        XCTAssertEqual(c.index.owners.count, 2)
+        XCTAssertEqual(store.saves.count, 1)
+        XCTAssertEqual(store.saves[0].owners.map(\.bundleID), ["com.a"])
+        XCTAssertEqual(store.saves[0].owners[0].entries, [entry(["File", "Close"])])
+        XCTAssertEqual(store.saves[0].owners[0].observedAt, t0)
+    }
+
+    func testExcludedOwnerNeverRecorded() {
+        settings.menuIndexExcludedBundleIDs = ["com.a"]
+        let c = makeController()
+        c.record(bundleID: "com.a", item: item(), entries: [entry(["File"])])
+        c.flushPendingSave()
+        XCTAssertEqual(c.index, .empty)
+        XCTAssertTrue(store.saves.isEmpty)
+    }
+
+    func testPersistenceOffDeletesFileKeepsMemory() {
+        let c = makeController()
+        c.record(bundleID: "com.a", item: item(), entries: [entry(["File"])])
+        settings.menuIndexPersistenceEnabled = false
+        c.settingsChanged()
+        c.flushPendingSave()
+        XCTAssertEqual(store.deletes, 1)
+        XCTAssertTrue(store.saves.isEmpty)
+        XCTAssertEqual(c.index.owners.count, 1)
+    }
+
+    func testExclusionRemovesOwnerAndSaves() {
+        let c = makeController()
+        c.record(bundleID: "com.a", item: item(), entries: [entry(["File"])])
+        c.record(bundleID: "com.b", item: item(), entries: [entry(["Edit"])])
+        c.flushPendingSave()
+        settings.menuIndexExcludedBundleIDs = ["com.a"]
+        c.settingsChanged()
+        c.flushPendingSave()
+        XCTAssertEqual(c.index.owners.map(\.bundleID), ["com.b"])
+        XCTAssertEqual(store.saves.last?.owners.map(\.bundleID), ["com.b"])
+    }
+
+    func testClearDeletesBoth() {
+        let c = makeController()
+        c.record(bundleID: "com.a", item: item(), entries: [entry(["File"])])
+        c.clear()
+        XCTAssertEqual(c.index, .empty)
+        XCTAssertEqual(store.deletes, 1)
+        c.flushPendingSave()
+        XCTAssertTrue(store.saves.isEmpty)
+    }
+
+    func testAccessibilityRevocationClearsMemoryOnly() {
+        let c = makeController()
+        c.record(bundleID: "com.a", item: item(), entries: [entry(["File"])])
+        c.flushPendingSave()
+        c.accessibilityRevoked()
+        c.flushPendingSave()
+        XCTAssertEqual(c.index, .empty)
+        XCTAssertEqual(store.deletes, 0)
+        XCTAssertEqual(store.saves.count, 1)
+    }
+
+    func testRefusalRefreshesOwnerEntries() {
+        let c = makeController()
+        c.record(bundleID: "com.a", item: item(), entries: [entry(["VPN", "Connect"])])
+        XCTAssertEqual(c.search("connect").count, 1)
+        c.record(bundleID: "com.a", item: item(), entries: [entry(["VPN", "Disconnect"])])
+        let results = c.search("connect")
+        XCTAssertEqual(results.map(\.entry.path), [["VPN", "Disconnect"]])
+    }
+
+    func testLoadFailureKeepsEmptyIndexAndReportsError() {
+        store.loadResult = .failure(.unreadable)
+        let c = makeController()
+        c.loadPersisted()
+        XCTAssertEqual(c.index, .empty)
+        XCTAssertEqual(c.storageError, .unreadable)
+        XCTAssertTrue(store.saves.isEmpty)
+    }
+
+    func testLoadErrorBlocksSavesUntilClear() {
+        store.loadResult = .failure(.unsupportedVersion)
+        let c = makeController()
+        c.loadPersisted()
+        c.record(bundleID: "com.a", item: item(), entries: [entry(["File"])])
+        c.flushPendingSave()
+        settings.menuIndexPersistenceEnabled = false
+        c.settingsChanged()
+        XCTAssertTrue(store.saves.isEmpty)
+        XCTAssertEqual(store.deletes, 0)
+        settings.menuIndexPersistenceEnabled = true
+        c.clear()
+        XCTAssertEqual(store.deletes, 1)
+        XCTAssertNil(c.storageError)
+        c.record(bundleID: "com.a", item: item(), entries: [entry(["File"])])
+        c.flushPendingSave()
+        XCTAssertEqual(store.saves.count, 1)
+    }
+
+    func testLoadedIndexDropsExcludedOwners() {
+        store.loadResult = .success(MenuIndex(schemaVersion: 1, owners: [
+            MenuIndexOwner(bundleID: "com.a", item: item(), entries: [entry(["File"])], observedAt: t0, lastExecutedAt: [:]),
+            MenuIndexOwner(bundleID: "com.b", item: item(), entries: [entry(["Edit"])], observedAt: t0, lastExecutedAt: [:]),
+        ]))
+        settings.menuIndexExcludedBundleIDs = ["com.a"]
+        let c = makeController()
+        c.loadPersisted()
+        XCTAssertEqual(c.index.owners.map(\.bundleID), ["com.b"])
+    }
+
+    func testRecordReplacesSameItemWhenCountChanged() {
+        let c = makeController()
+        c.record(bundleID: "com.a", item: item(1, count: 1), entries: [entry(["File"])])
+        c.record(bundleID: "com.a", item: item(1, count: 2), entries: [entry(["Edit"])])
+        XCTAssertEqual(c.index.owners.count, 1)
+        XCTAssertEqual(c.index.owners[0].entries, [entry(["Edit"])])
+    }
+
+    func testRecordReplacesByAXIdentifier() {
+        let c = makeController()
+        c.record(bundleID: "com.a", item: item(0, ax: "x"), entries: [entry(["File"])])
+        c.record(bundleID: "com.a", item: item(3, ax: "x"), entries: [entry(["Edit"])])
+        c.record(bundleID: "com.a", item: item(4, ax: "y"), entries: [entry(["View"])])
+        XCTAssertEqual(c.index.owners.count, 2)
+    }
+
+    func testRecordKeepsLastExecutedOnlyForExistingPaths() {
+        let c = makeController()
+        let keep = entry(["File", "Open"]), gone = entry(["File", "Old"])
+        c.record(bundleID: "com.a", item: item(), entries: [keep, gone])
+        c.markExecuted(c.search("open")[0])
+        c.markExecuted(c.search("old")[0])
+        XCTAssertEqual(c.index.owners[0].lastExecutedAt.count, 2)
+        c.record(bundleID: "com.a", item: item(), entries: [keep])
+        XCTAssertEqual(Array(c.index.owners[0].lastExecutedAt.keys), [MenuIndexOwner.executionKey(keep.path)])
+    }
+
+    func testEntriesCapped() {
+        let c = makeController()
+        let many = (0..<(MenuIndex.maxEntries + 20)).map { entry(["M", "I\($0)"]) }
+        c.record(bundleID: "com.a", item: item(), entries: many)
+        XCTAssertEqual(c.index.owners[0].entries.count, MenuIndex.maxEntries)
+    }
+
+    func testEmptySnapshotDoesNotWipeLearnedOwner() async {
+        let c = makeController()
+        var cand = MenuBarScanner.Candidate(id: UUID(), pid: 1, bundleID: "com.a", label: "A")
+        cand.identity = item()
+        source.list = [cand]
+        c.record(bundleID: "com.a", item: item(), entries: [entry(["File"])])
+        await c.refreshFromCandidates()
+        XCTAssertEqual(c.index.owners[0].entries, [entry(["File"])])
+    }
+
+    func testRefreshRecordsAndUnindexedOwners() async {
+        let c = makeController()
+        var a = MenuBarScanner.Candidate(id: UUID(), pid: 1, bundleID: "com.a", label: "A")
+        a.identity = item(0)
+        var b = MenuBarScanner.Candidate(id: UUID(), pid: 2, bundleID: "com.b", label: "B")
+        b.identity = item(0)
+        var x = MenuBarScanner.Candidate(id: UUID(), pid: 3, bundleID: "com.x", label: "X")
+        x.identity = item(0)
+        source.list = [a, b, x]
+        source.snapshots[a.id] = [entry(["File"])]
+        settings.menuIndexExcludedBundleIDs = ["com.x"]
+        await c.refreshFromCandidates()
+        XCTAssertEqual(c.index.owners.map(\.bundleID), ["com.a"])
+        XCTAssertEqual(c.unindexedOwners().map(\.bundleID), ["com.b"])
+    }
+
+    func testSearchDisabledReturnsEmpty() {
+        let c = makeController()
+        c.record(bundleID: "com.a", item: item(), entries: [entry(["File"])])
+        XCTAssertEqual(c.search("file").count, 1)
+        settings.menuSearchEnabled = false
+        XCTAssertTrue(c.search("file").isEmpty)
+    }
+
+    func testSearchUsesAppNameAndFindsPidOwners() {
+        let c = makeController()
+        c.record(bundleID: "com.a", item: item(), entries: [entry(["File"])])
+        c.record(bundleID: "pid:7", item: item(), entries: [entry(["Zebra"])])
+        XCTAssertEqual(c.search("alpha").count, 1)
+        XCTAssertEqual(c.search("zebra").count, 1)
+    }
+
+    func testSaveErrorIsReportedAndNotRetried() {
+        store.saveError = .writeFailed
+        let c = makeController()
+        c.record(bundleID: "com.a", item: item(), entries: [entry(["File"])])
+        c.flushPendingSave()
+        XCTAssertEqual(c.storageError, .writeFailed)
+        store.saveError = nil
+        c.record(bundleID: "com.a", item: item(), entries: [entry(["Edit"])])
+        c.flushPendingSave()
+        XCTAssertTrue(store.saves.isEmpty)
+    }
+}
