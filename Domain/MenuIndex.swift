@@ -19,6 +19,9 @@ struct MenuIndexOwner: Codable, Equatable, Sendable {
     var entries: [MenuIndexEntry]
     var observedAt: Date
     var lastExecutedAt: [String: Date]
+
+    /// Key format of `lastExecutedAt`.
+    static func executionKey(_ path: [String]) -> String { path.joined(separator: "\u{1F}") }
 }
 
 struct MenuIndex: Codable, Equatable, Sendable {

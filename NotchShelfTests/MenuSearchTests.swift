@@ -98,15 +98,23 @@ final class MenuSearchRankingTests: XCTestCase {
     }
 
     func testLeafMatchBeatsPathMatch() {
-        let idx = index([entry(["Pause options", "Resume"]), entry(["Pause"])])
+        let idx = index([entry(["Pause", "Menu"]), entry(["Menu", "Pause"])])
         let result = rank("pause", idx)
-        XCTAssertEqual(result.first?.entry.path, ["Pause"])
         XCTAssertEqual(result.count, 2)
+        XCTAssertEqual(result.first?.entry.path, ["Menu", "Pause"])
+    }
+
+    func testExactWordPrefersWordStartAlignment() {
+        let idx = index([entry(["pa", "xusxe", "z"]), entry(["Pause", "Zzzz"])])
+        let result = rank("pause", idx, names: ["a.app": "app"])
+        XCTAssertEqual(result.count, 2)
+        XCTAssertEqual(result.first?.entry.path, ["Pause", "Zzzz"])
+        XCTAssertGreaterThan(result[0].score, result[1].score)
     }
 
     func testRecentExecutionBoosts() {
         let a = entry(["Tools", "Run"]), b = entry(["Tools", "Rum"])
-        let key = b.path.joined(separator: "\u{1F}")
+        let key = MenuIndexOwner.executionKey(b.path)
         let idx = index([a, b], executed: [key: now.addingTimeInterval(-86_400)])
         let result = rank("tools", idx)
         XCTAssertEqual(result.first?.entry.path, b.path)
@@ -119,15 +127,18 @@ final class MenuSearchRankingTests: XCTestCase {
     }
 
     func testBlankAndHugeQueries() {
-        let idx = index((0..<128).map { entry(["Menu", "aaaa item \($0)"]) }, bundleID: "a.app")
+        let entries = (0..<128).map { entry(["Menu", "aaaa item \($0)"]) }
         let many = MenuIndex(schemaVersion: 1, owners: (0..<64).map { i in
             MenuIndexOwner(bundleID: "app\(i).x", item: MenuItemIdentity(axIdentifier: nil, position: i, ownerItemCount: 64),
-                           entries: idx.owners[0].entries, observedAt: now, lastExecutedAt: [:])
+                           entries: entries, observedAt: now, lastExecutedAt: [:])
         })
         XCTAssertEqual(rank("", many), [])
         XCTAssertEqual(rank("   ", many), [])
-        let result = rank(String(repeating: "a", count: 10_000), many)
-        XCTAssertLessThanOrEqual(result.count, MenuSearchRanking.maxResults)
+        XCTAssertEqual(rank("item", many).count, MenuSearchRanking.maxResults)
+
+        let long = index([entry([String(repeating: "a", count: 130)])])
+        let huge = String(repeating: "a", count: MenuSearchRanking.maxQueryLength) + String(repeating: "b", count: 9_872)
+        XCTAssertEqual(rank(huge, long).count, 1)
     }
 
     func testCaseAndDiacriticsInsensitive() {

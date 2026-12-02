@@ -12,7 +12,6 @@ enum MenuSearchRanking {
     static let maxResults = 50
 
     private static let recentWindow: TimeInterval = 7 * 24 * 3600
-    private static let separator = "\u{1F}"
 
     /// Case- and diacritic-insensitive subsequence search over `appName + " " + path`.
     /// Disabled items are returned after all enabled ones.
@@ -33,7 +32,7 @@ enum MenuSearchRanking {
                 if let leaf = folded.last, match(needle, in: Array(leaf.unicodeScalars)) != nil {
                     score += 60
                 }
-                let key = entry.path.joined(separator: separator)
+                let key = MenuIndexOwner.executionKey(entry.path)
                 if let last = owner.lastExecutedAt[key], now.timeIntervalSince(last) <= recentWindow, last <= now {
                     score += 40
                 }
@@ -55,19 +54,32 @@ enum MenuSearchRanking {
         s.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
     }
 
-    /// Greedy left-to-right subsequence match, O(text). Returns nil when the needle is not a subsequence.
+    /// Best-scoring subsequence alignment (word-start and consecutive bonuses), O(needle x text).
+    /// Returns nil when the needle is not a subsequence.
     private static func match(_ needle: [Unicode.Scalar], in text: [Unicode.Scalar]) -> Int? {
-        var n = 0
-        var score = 0
-        var previous = -2
-        for (i, ch) in text.enumerated() where n < needle.count && ch == needle[n] {
-            let wordStart = i == 0 || text[i - 1] == " "
-            if wordStart { score += 10 }
-            if i == previous + 1 { score += 5 }
-            score += 1
-            previous = i
-            n += 1
+        guard needle.count <= text.count else { return nil }
+        // prev[j]: best score with needle[i-1] placed exactly at text[j]; -1 means impossible.
+        var prev = [Int](repeating: -1, count: text.count)
+        var cur = prev
+        for i in 0..<needle.count {
+            var prefixBest = -1 // best prev[k] for k < j - 1
+            for j in 0..<text.count {
+                cur[j] = -1
+                if j >= 1, j >= 2 { prefixBest = max(prefixBest, prev[j - 2]) }
+                guard text[j] == needle[i] else { continue }
+                let base = 1 + ((j == 0 || text[j - 1] == " ") ? 10 : 0)
+                var best = -1
+                if i == 0 {
+                    best = 0
+                } else {
+                    if prefixBest >= 0 { best = prefixBest }
+                    if j >= 1, prev[j - 1] >= 0 { best = max(best, prev[j - 1] + 5) }
+                }
+                if best >= 0 { cur[j] = best + base }
+            }
+            swap(&prev, &cur)
         }
-        return n == needle.count ? score : nil
+        let result = prev.max() ?? -1
+        return result >= 0 ? result : nil
     }
 }
