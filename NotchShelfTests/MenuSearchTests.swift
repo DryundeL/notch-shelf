@@ -147,3 +147,85 @@ final class MenuSearchRankingTests: XCTestCase {
         XCTAssertEqual(rank("ЁЛКА", idx).count, 1)
     }
 }
+
+final class MenuPathMatchingTests: XCTestCase {
+    private func live(_ identifier: String?, position: Int, count: Int) -> LiveStatusItem {
+        LiveStatusItem(candidateID: UUID(),
+                       identity: MenuItemIdentity(axIdentifier: identifier, position: position, ownerItemCount: count))
+    }
+
+    private func stored(_ identifier: String?, position: Int, count: Int) -> MenuItemIdentity {
+        MenuItemIdentity(axIdentifier: identifier, position: position, ownerItemCount: count)
+    }
+
+    private func node(_ title: String, enabled: Bool = true, isMenuItem: Bool = true) -> LiveMenuNode {
+        LiveMenuNode(title: title, enabled: enabled, isMenuItem: isMenuItem)
+    }
+
+    func testIdentifierWinsOverPosition() {
+        let items = [live("y", position: 0, count: 2), live("x", position: 1, count: 2)]
+        XCTAssertEqual(MenuPathMatching.resolve(stored("x", position: 0, count: 2), among: items), items[1].candidateID)
+    }
+
+    func testPositionIdentityRequiresSameItemCount() {
+        let items = (0..<3).map { live(nil, position: $0, count: 3) }
+        XCTAssertNil(MenuPathMatching.resolve(stored(nil, position: 0, count: 2), among: items))
+    }
+
+    func testPositionIdentityMatchesWhenCountEqual() {
+        let items = (0..<2).map { live(nil, position: $0, count: 2) }
+        XCTAssertEqual(MenuPathMatching.resolve(stored(nil, position: 1, count: 2), among: items), items[1].candidateID)
+    }
+
+    func testDuplicatePositionIsAmbiguous() {
+        let items = [live(nil, position: 1, count: 2), live(nil, position: 1, count: 2)]
+        XCTAssertNil(MenuPathMatching.resolve(stored(nil, position: 1, count: 2), among: items))
+    }
+
+    func testDuplicateIdentifierIsAmbiguous() {
+        let items = [live("x", position: 0, count: 2), live("x", position: 1, count: 2)]
+        XCTAssertNil(MenuPathMatching.resolve(stored("x", position: 0, count: 2), among: items))
+    }
+
+    func testMissingIdentifierDoesNotFallBackToPosition() {
+        let items = [live("other", position: 0, count: 2), live(nil, position: 1, count: 2)]
+        XCTAssertNil(MenuPathMatching.resolve(stored("x", position: 0, count: 2), among: items))
+    }
+
+    func testRenamedTargetIsRefused() {
+        XCTAssertEqual(MenuPathMatching.step(expectedTitle: "Connect", expectedPosition: 0, isLeaf: true,
+                                             children: [node("Disconnect")]), .refuse)
+    }
+
+    func testNoMatchRefuses() {
+        XCTAssertEqual(MenuPathMatching.step(expectedTitle: "Open", expectedPosition: 0, isLeaf: false, children: []), .refuse)
+        XCTAssertEqual(MenuPathMatching.step(expectedTitle: "Open", expectedPosition: 0, isLeaf: false,
+                                             children: [node("Open", isMenuItem: false)]), .refuse)
+    }
+
+    func testDisabledLeafIsRefused() {
+        XCTAssertEqual(MenuPathMatching.step(expectedTitle: "Open", expectedPosition: 0, isLeaf: true,
+                                             children: [node("Open", enabled: false)]), .refuse)
+    }
+
+    func testDisabledSubmenuParentIsAllowed() {
+        XCTAssertEqual(MenuPathMatching.step(expectedTitle: "More", expectedPosition: 0, isLeaf: false,
+                                             children: [node("More", enabled: false)]), .descend(index: 0))
+    }
+
+    func testSingleTitleMatchIgnoresPosition() {
+        XCTAssertEqual(MenuPathMatching.step(expectedTitle: "Open", expectedPosition: 5, isLeaf: true,
+                                             children: [node("Quit"), node("Open")]), .descend(index: 1))
+    }
+
+    func testDuplicateTitlesUsePosition() {
+        let children = [node("A"), node("Open"), node("B"), node("Open")]
+        XCTAssertEqual(MenuPathMatching.step(expectedTitle: "Open", expectedPosition: 3, isLeaf: true, children: children), .descend(index: 3))
+        XCTAssertEqual(MenuPathMatching.step(expectedTitle: "Open", expectedPosition: 2, isLeaf: true, children: children), .refuse)
+    }
+
+    func testLiveTitleIsSanitisedBeforeComparison() {
+        XCTAssertEqual(MenuPathMatching.step(expectedTitle: "Open", expectedPosition: 0, isLeaf: true,
+                                             children: [node("Op\u{0007}en")]), .descend(index: 0))
+    }
+}
