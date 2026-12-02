@@ -105,10 +105,11 @@ final class MenuSearchRankingTests: XCTestCase {
     }
 
     func testExactWordPrefersWordStartAlignment() {
-        let idx = index([entry(["pa", "xusxe", "z"]), entry(["Pause", "Zzzz"])])
+        // Greedy puts the first "p" inside "app" and scores "app pause zz" at 20 (below "app aused zz" at 30);
+        // best alignment uses the word-start "p" and scores 35.
+        let idx = index([entry(["aused", "zz"]), entry(["Pause", "zz"])])
         let result = rank("pause", idx, names: ["a.app": "app"])
-        XCTAssertEqual(result.count, 2)
-        XCTAssertEqual(result.first?.entry.path, ["Pause", "Zzzz"])
+        XCTAssertEqual(result.map(\.entry.path), [["Pause", "zz"], ["aused", "zz"]])
         XCTAssertGreaterThan(result[0].score, result[1].score)
     }
 

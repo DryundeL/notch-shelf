@@ -65,7 +65,7 @@ enum MenuSearchRanking {
             var prefixBest = -1 // best prev[k] for k < j - 1
             for j in 0..<text.count {
                 cur[j] = -1
-                if j >= 1, j >= 2 { prefixBest = max(prefixBest, prev[j - 2]) }
+                if j >= 2 { prefixBest = max(prefixBest, prev[j - 2]) }
                 guard text[j] == needle[i] else { continue }
                 let base = 1 + ((j == 0 || text[j - 1] == " ") ? 10 : 0)
                 var best = -1
