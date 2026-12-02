@@ -839,3 +839,48 @@ private final class SlowSnapshotSource: MenuSnapshotSource {
     }
     func resume(_ entries: [MenuIndexEntry]) { continuation?.resume(returning: entries); continuation = nil }
 }
+
+final class MenuExecutionPolicyTests: XCTestCase {
+    private typealias Action = MenuExecutionPolicy.Action
+
+    private func next(resolved: Bool = true, hiddenIn: HiddenPlace = .visible, hasIndexedMenu: Bool = true,
+                      menuOpened: Bool = false, attempt: Int = 0) -> Action {
+        MenuExecutionPolicy.nextAction(resolved: resolved, hiddenIn: hiddenIn, hasIndexedMenu: hasIndexedMenu,
+                                       menuOpened: menuOpened, attempt: attempt)
+    }
+
+    func testUnresolvedRefusesBeforeAnyPress() {
+        for place in [HiddenPlace.visible, .shelf, .section] {
+            for attempt in 0...2 {
+                XCTAssertEqual(next(resolved: false, hiddenIn: place, attempt: attempt), .refuseChanged)
+                XCTAssertEqual(next(resolved: false, hiddenIn: place, menuOpened: true, attempt: attempt), .refuseChanged)
+            }
+        }
+    }
+
+    func testSectionHiddenRefuses() {
+        XCTAssertEqual(next(hiddenIn: .section), .refuseSection)
+        XCTAssertEqual(next(hiddenIn: .section, menuOpened: true, attempt: 1), .refuseSection)
+    }
+
+    func testShelfHiddenRevealsBeforePress() {
+        XCTAssertEqual(next(hiddenIn: .shelf), .reveal)
+        XCTAssertEqual(next(hiddenIn: .visible), .press)
+    }
+
+    func testForwardOnlyWhenMenuWasIndexed() {
+        XCTAssertEqual(next(hasIndexedMenu: true, attempt: 1), .forwardClick)
+        XCTAssertEqual(next(hasIndexedMenu: false, attempt: 1), .giveUp)
+    }
+
+    func testGiveUpAfterSecondAttempt() {
+        XCTAssertEqual(next(attempt: 2), .giveUp)
+        XCTAssertEqual(next(attempt: 5), .giveUp)
+        XCTAssertEqual(next(hiddenIn: .shelf, attempt: 1), .giveUp)
+    }
+
+    func testOpenedMenuIsPerformed() {
+        XCTAssertEqual(next(menuOpened: true, attempt: 1), .perform)
+        XCTAssertEqual(next(menuOpened: true, attempt: 2), .perform)
+    }
+}
