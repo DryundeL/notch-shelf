@@ -42,12 +42,6 @@ extension MenuBarScanner {
         return list.contains { CFGetTypeID($0) == AXUIElementGetTypeID() && CFEqual($0, menu.element) }
     }
 
-    /// The menu is still open (its element is alive). Used only to keep a reveal while the user reads a menu.
-    func isOpen(_ menu: AXElementRef) -> Bool {
-        var role: CFTypeRef?
-        return AXUIElementCopyAttributeValue(menu.element, kAXRoleAttribute as CFString, &role) == .success
-    }
-
     /// Walks `entry` inside the already open status item menu `root` and presses the leaf.
     ///
     /// Each level is matched with `MenuPathMatching.step` over exactly `menuItemChildren(of:)` (the list
@@ -60,7 +54,8 @@ extension MenuBarScanner {
         guard AXIsProcessTrusted() else {
             return .unavailable(L("Accessibility недоступен. Повторите сканирование после выдачи доступа."))
         }
-        guard !entry.path.isEmpty, entry.path.count == entry.positions.count, entry.path.count <= MenuIndex.maxDepth else {
+        guard !entry.path.isEmpty, entry.path.count == entry.positions.count, entry.duplicatedTitle.count == entry.path.count,
+              entry.path.count <= MenuIndex.maxDepth else {
             return refuse(root)
         }
         var menu = root.element
@@ -74,11 +69,14 @@ extension MenuBarScanner {
                 LiveMenuNode(title: Self.title(of: child) ?? "", enabled: Self.isEnabled(child), isMenuItem: true)
             }
             let isLeaf = level == entry.path.count - 1
+            // `isLeaf: false` identifies the item only; the leaf's enabled state is checked below so a
+            // disabled leaf gets its own outcome instead of "item changed".
             let step = MenuPathMatching.step(expectedTitle: entry.path[level], expectedPosition: entry.positions[level],
-                                             isLeaf: isLeaf, children: nodes)
+                                             isLeaf: false, requireExactPosition: entry.duplicatedTitle[level], children: nodes)
             guard case .descend(let index) = step else { return refuse(root) }
             let item = children[index]
             if isLeaf {
+                guard nodes[index].enabled else { return refuse(root, disabled: true) }
                 return press(item, expectedTitle: entry.path[level], root: root, deadline: deadline)
             }
             guard let submenu = Self.submenu(of: item) else { return refuse(root) }
@@ -94,8 +92,8 @@ extension MenuBarScanner {
         guard AXUIElementCopyAttributeValue(item, kAXRoleAttribute as CFString, &role) == .success,
               role as? String == kAXMenuItemRole,
               let title = Self.title(of: item), Self.safe(title) == expectedTitle,
-              Self.isEnabled(item),
               Self.hasNoSubmenu(item) else { return refuse(root) }
+        guard Self.isEnabled(item) else { return refuse(root, disabled: true) }
         guard !Task.isCancelled else { return cancel(root, L("Операция отменена.")) }
         guard ContinuousClock.now < deadline else { return refuse(root) }
         switch AXUIElementPerformAction(item, kAXPressAction as CFString) {
@@ -109,10 +107,11 @@ extension MenuBarScanner {
         }
     }
 
-    /// Path mismatch: re-read the open menu, then close it. Nothing is pressed.
-    private func refuse(_ root: AXElementRef) -> MenuExecutionOutcome {
+    /// Path mismatch (or a disabled leaf): re-read the open menu, then close it. Nothing is pressed.
+    private func refuse(_ root: AXElementRef, disabled: Bool = false) -> MenuExecutionOutcome {
         let refreshed = Task.isCancelled ? [] : Self.indexEntries(from: readIndexMenu(root.element))
         closeMenu(root)
+        if disabled { return .disabled(refreshed: refreshed) }
         guard !refreshed.isEmpty else {
             return .unavailable(L("Пункт изменился, а меню не удалось перечитать. Откройте меню значка заново."))
         }

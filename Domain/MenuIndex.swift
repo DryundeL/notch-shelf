@@ -11,6 +11,9 @@ struct MenuIndexEntry: Codable, Equatable, Sendable {
     var positions: [Int]
     var enabled: Bool
     var checked: Bool
+    /// Per path level: at index time more than one sibling `AXMenuItem` had this `safe()` title.
+    /// Such a level is matched only at its exact position (see `MenuPathMatching.step`).
+    var duplicatedTitle: [Bool]
 }
 
 struct MenuIndexOwner: Codable, Equatable, Sendable {
@@ -53,6 +56,7 @@ struct MenuIndex: Codable, Equatable, Sendable {
             owner.entries.count <= Self.maxEntries &&
             owner.entries.allSatisfy { entry in
                 !entry.path.isEmpty && entry.path.count <= Self.maxDepth && entry.positions.count == entry.path.count &&
+                entry.duplicatedTitle.count == entry.path.count &&
                 entry.path.allSatisfy { !$0.isEmpty && $0.count <= Self.maxPathElementLength } &&
                 entry.positions.allSatisfy { $0 >= 0 }
             } &&

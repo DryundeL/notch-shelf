@@ -32,18 +32,26 @@ enum MenuPathMatching {
 
     /// `index` refers to `children`; a child's position is its index. Titles are compared after
     /// `MenuBarScanner.safe`, as stored paths are already sanitised.
-    static func step(expectedTitle: String, expectedPosition: Int, isLeaf: Bool, children: [LiveMenuNode]) -> Step {
+    /// `requireExactPosition`: the title was duplicated among siblings at index time, so a single remaining
+    /// match may be the other duplicate; descend only if exactly one match sits at `expectedPosition`.
+    static func step(expectedTitle: String, expectedPosition: Int, isLeaf: Bool, requireExactPosition: Bool,
+                     children: [LiveMenuNode]) -> Step {
         let matches = children.indices.filter {
             children[$0].isMenuItem && MenuBarScanner.safe(children[$0].title) == expectedTitle
         }
         let chosen: Int
-        switch matches.count {
-        case 0: return .refuse
-        case 1: chosen = matches[0]
-        default:
-            let atPosition = matches.filter { $0 == expectedPosition }
-            guard atPosition.count == 1 else { return .refuse }
-            chosen = atPosition[0]
+        if requireExactPosition {
+            guard matches.count == 1, matches[0] == expectedPosition else { return .refuse }
+            chosen = matches[0]
+        } else {
+            switch matches.count {
+            case 0: return .refuse
+            case 1: chosen = matches[0]
+            default:
+                let atPosition = matches.filter { $0 == expectedPosition }
+                guard atPosition.count == 1 else { return .refuse }
+                chosen = atPosition[0]
+            }
         }
         if isLeaf && !children[chosen].enabled { return .refuse }
         return .descend(index: chosen)
@@ -67,6 +75,8 @@ enum MenuExecutionOutcome: Equatable, Sendable {
     case refused(refreshed: [MenuIndexEntry])
     case itemNotFound
     case menuDidNotOpen
+    /// The path matched but the leaf is disabled now; nothing was pressed, the menu was closed.
+    case disabled(refreshed: [MenuIndexEntry])
     case unavailable(String)
 }
 

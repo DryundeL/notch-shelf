@@ -161,3 +161,4 @@
 "Пункт нажат, но приложение не подтвердило выполнение." = "The item was pressed, but the app did not confirm it.";
 "Пункт не нажат: %@." = "The item was not pressed: %@.";
 "Пункт изменился, а меню не удалось перечитать. Откройте меню значка заново." = "The item has changed and the menu could not be re-read. Open the icon's menu again.";
+"Пункт сейчас недоступен." = "The item is unavailable right now.";

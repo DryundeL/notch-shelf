@@ -234,20 +234,24 @@ extension MenuBarScanner {
     /// `MenuIndex.maxEntries` entries and `MenuIndex.maxDepth` path elements.
     nonisolated static func indexEntries(from menu: [MenuEntry]) -> [MenuIndexEntry] {
         var result: [MenuIndexEntry] = []
-        func walk(_ nodes: [MenuEntry], path: [String], positions: [Int]) {
+        func walk(_ nodes: [MenuEntry], path: [String], positions: [Int], duplicated: [Bool]) {
+            var titleCounts: [String: Int] = [:]
+            for node in nodes { titleCounts[node.title, default: 0] += 1 }
             for node in nodes {
                 guard result.count < MenuIndex.maxEntries else { return }
                 guard path.count < MenuIndex.maxDepth else { return }
                 let nodePath = path + [node.title], nodePositions = positions + [node.position]
+                let nodeDuplicated = duplicated + [titleCounts[node.title, default: 0] > 1]
                 if node.children.isEmpty {
                     guard !node.separator, !node.truncated, !node.title.isEmpty else { continue }
-                    result.append(MenuIndexEntry(path: nodePath, positions: nodePositions, enabled: node.enabled, checked: node.checked))
+                    result.append(MenuIndexEntry(path: nodePath, positions: nodePositions, enabled: node.enabled,
+                                                 checked: node.checked, duplicatedTitle: nodeDuplicated))
                 } else {
-                    walk(node.children, path: nodePath, positions: nodePositions)
+                    walk(node.children, path: nodePath, positions: nodePositions, duplicated: nodeDuplicated)
                 }
             }
         }
-        walk(menu, path: [], positions: [])
+        walk(menu, path: [], positions: [], duplicated: [])
         return result
     }
 

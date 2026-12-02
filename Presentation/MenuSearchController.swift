@@ -232,6 +232,11 @@ final class MenuSearchController {
         case .refused(let refreshed):
             if generation == started { record(bundleID: result.bundleID, item: result.item, entries: refreshed) }
             return L("Пункт изменился, индекс обновлён. Выберите пункт снова.")
+        case .disabled(let refreshed):
+            if generation == started, !refreshed.isEmpty {
+                record(bundleID: result.bundleID, item: result.item, entries: refreshed)
+            }
+            return L("Пункт сейчас недоступен.")
         case .itemNotFound:
             return L("Значок изменился. Откройте его меню, чтобы обновить индекс.")
         case .menuDidNotOpen:

@@ -4,7 +4,8 @@ import XCTest
 
 final class MenuIndexTests: XCTestCase {
     private func entry(_ path: [String] = ["File", "Open"]) -> MenuIndexEntry {
-        MenuIndexEntry(path: path, positions: Array(0..<path.count), enabled: true, checked: false)
+        MenuIndexEntry(path: path, positions: Array(0..<path.count), enabled: true, checked: false,
+                       duplicatedTitle: Array(repeating: false, count: path.count))
     }
 
     private func owner(_ bundleID: String, position: Int = 0, observedAt: Date = Date(timeIntervalSince1970: 0),
@@ -63,8 +64,12 @@ final class MenuIndexTests: XCTestCase {
         let deep = entry((0..<7).map { "m\($0)" })
         XCTAssertFalse(index([owner("a.app", entries: [deep])]).isValid)
 
-        let mismatch = MenuIndexEntry(path: ["A", "B"], positions: [0], enabled: true, checked: false)
+        let mismatch = MenuIndexEntry(path: ["A", "B"], positions: [0], enabled: true, checked: false, duplicatedTitle: [false, false])
         XCTAssertFalse(index([owner("a.app", entries: [mismatch])]).isValid)
+
+        var flagMismatch = entry(["A", "B"])
+        flagMismatch.duplicatedTitle = [false]
+        XCTAssertFalse(index([owner("a.app", entries: [flagMismatch])]).isValid)
 
         XCTAssertFalse(index([owner("a/b")]).isValid)
         XCTAssertFalse(index([owner("")]).isValid)
@@ -79,7 +84,7 @@ final class MenuIndexTests: XCTestCase {
     }
 
     func testValidityRejectsNegativeNumbers() {
-        let negative = MenuIndexEntry(path: ["A", "B"], positions: [0, -1], enabled: true, checked: false)
+        let negative = MenuIndexEntry(path: ["A", "B"], positions: [0, -1], enabled: true, checked: false, duplicatedTitle: [false, false])
         XCTAssertFalse(index([owner("a.app", entries: [negative])]).isValid)
 
         var badPosition = owner("a.app")
@@ -122,7 +127,7 @@ final class FileMenuIndexStoreTests: XCTestCase {
     }
 
     private func entry() -> MenuIndexEntry {
-        MenuIndexEntry(path: ["File", "Open"], positions: [0, 1], enabled: true, checked: false)
+        MenuIndexEntry(path: ["File", "Open"], positions: [0, 1], enabled: true, checked: false, duplicatedTitle: [false, false])
     }
 
     private func owner(entries: [MenuIndexEntry]? = nil) -> MenuIndexOwner {
@@ -181,7 +186,7 @@ final class FileMenuIndexStoreTests: XCTestCase {
 
     func testDecodedButInvalidIndexIsUnreadable() throws {
         let bad = MenuIndex(schemaVersion: 1, owners: [owner(entries: [MenuIndexEntry(
-            path: ["A"], positions: [-1], enabled: true, checked: false)])])
+            path: ["A"], positions: [-1], enabled: true, checked: false, duplicatedTitle: [false])])])
         try seed(try JSONEncoder().encode(bad))
         assertThrows(.unreadable) { _ = try store.load() }
     }
@@ -231,7 +236,8 @@ final class MenuSearchRankingTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_000_000_000)
 
     private func entry(_ path: [String], enabled: Bool = true) -> MenuIndexEntry {
-        MenuIndexEntry(path: path, positions: Array(0..<path.count), enabled: enabled, checked: false)
+        MenuIndexEntry(path: path, positions: Array(0..<path.count), enabled: enabled, checked: false,
+                       duplicatedTitle: Array(repeating: false, count: path.count))
     }
 
     private func index(_ entries: [MenuIndexEntry], bundleID: String = "a.app",
@@ -348,39 +354,50 @@ final class MenuPathMatchingTests: XCTestCase {
     }
 
     func testRenamedTargetIsRefused() {
-        XCTAssertEqual(MenuPathMatching.step(expectedTitle: "Connect", expectedPosition: 0, isLeaf: true,
+        XCTAssertEqual(MenuPathMatching.step(expectedTitle: "Connect", expectedPosition: 0, isLeaf: true, requireExactPosition: false,
                                              children: [node("Disconnect")]), .refuse)
     }
 
     func testNoMatchRefuses() {
-        XCTAssertEqual(MenuPathMatching.step(expectedTitle: "Open", expectedPosition: 0, isLeaf: false, children: []), .refuse)
-        XCTAssertEqual(MenuPathMatching.step(expectedTitle: "Open", expectedPosition: 0, isLeaf: false,
+        XCTAssertEqual(MenuPathMatching.step(expectedTitle: "Open", expectedPosition: 0, isLeaf: false, requireExactPosition: false, children: []), .refuse)
+        XCTAssertEqual(MenuPathMatching.step(expectedTitle: "Open", expectedPosition: 0, isLeaf: false, requireExactPosition: false,
                                              children: [node("Open", isMenuItem: false)]), .refuse)
     }
 
     func testDisabledLeafIsRefused() {
-        XCTAssertEqual(MenuPathMatching.step(expectedTitle: "Open", expectedPosition: 0, isLeaf: true,
+        XCTAssertEqual(MenuPathMatching.step(expectedTitle: "Open", expectedPosition: 0, isLeaf: true, requireExactPosition: false,
                                              children: [node("Open", enabled: false)]), .refuse)
     }
 
     func testDisabledSubmenuParentIsAllowed() {
-        XCTAssertEqual(MenuPathMatching.step(expectedTitle: "More", expectedPosition: 0, isLeaf: false,
+        XCTAssertEqual(MenuPathMatching.step(expectedTitle: "More", expectedPosition: 0, isLeaf: false, requireExactPosition: false,
                                              children: [node("More", enabled: false)]), .descend(index: 0))
     }
 
     func testSingleTitleMatchIgnoresPosition() {
-        XCTAssertEqual(MenuPathMatching.step(expectedTitle: "Open", expectedPosition: 5, isLeaf: true,
+        XCTAssertEqual(MenuPathMatching.step(expectedTitle: "Open", expectedPosition: 5, isLeaf: true, requireExactPosition: false,
                                              children: [node("Quit"), node("Open")]), .descend(index: 1))
     }
 
     func testDuplicateTitlesUsePosition() {
         let children = [node("A"), node("Open"), node("B"), node("Open")]
-        XCTAssertEqual(MenuPathMatching.step(expectedTitle: "Open", expectedPosition: 3, isLeaf: true, children: children), .descend(index: 3))
-        XCTAssertEqual(MenuPathMatching.step(expectedTitle: "Open", expectedPosition: 2, isLeaf: true, children: children), .refuse)
+        XCTAssertEqual(MenuPathMatching.step(expectedTitle: "Open", expectedPosition: 3, isLeaf: true, requireExactPosition: false, children: children), .descend(index: 3))
+        XCTAssertEqual(MenuPathMatching.step(expectedTitle: "Open", expectedPosition: 2, isLeaf: true, requireExactPosition: false, children: children), .refuse)
+    }
+
+    func testDuplicatedTitleRequiresExactPosition() {
+        // Two "Connect" items were indexed; one profile is gone. The remaining one belongs to another profile.
+        XCTAssertEqual(MenuPathMatching.step(expectedTitle: "Connect", expectedPosition: 3, isLeaf: true, requireExactPosition: true,
+                                             children: [node("Work"), node("Connect")]), .refuse)
+        XCTAssertEqual(MenuPathMatching.step(expectedTitle: "Connect", expectedPosition: 1, isLeaf: true, requireExactPosition: true,
+                                             children: [node("Work"), node("Connect")]), .descend(index: 1))
+        // Still duplicated now: exactly one match is required even at the expected position.
+        XCTAssertEqual(MenuPathMatching.step(expectedTitle: "Connect", expectedPosition: 1, isLeaf: true, requireExactPosition: true,
+                                             children: [node("Work"), node("Connect"), node("Home"), node("Connect")]), .refuse)
     }
 
     func testLiveTitleIsSanitisedBeforeComparison() {
-        XCTAssertEqual(MenuPathMatching.step(expectedTitle: "Open", expectedPosition: 0, isLeaf: true,
+        XCTAssertEqual(MenuPathMatching.step(expectedTitle: "Open", expectedPosition: 0, isLeaf: true, requireExactPosition: false,
                                              children: [node("Op\u{0007}en")]), .descend(index: 0))
     }
 }
@@ -455,7 +472,17 @@ final class MenuSnapshotIndexTests: XCTestCase {
         let recent = entry("Recent", position: 1, children: [doc])
         let file = entry("File", position: 0, children: [recent])
         let result = MenuBarScanner.indexEntries(from: [file])
-        XCTAssertEqual(result, [MenuIndexEntry(path: ["File", "Recent", "Doc"], positions: [0, 1, 2], enabled: true, checked: true)])
+        XCTAssertEqual(result, [MenuIndexEntry(path: ["File", "Recent", "Doc"], positions: [0, 1, 2], enabled: true, checked: true,
+                                                     duplicatedTitle: [false, false, false])])
+    }
+
+    func testDuplicatedSiblingTitlesAreFlagged() {
+        let work = entry("Work", position: 0, children: [entry("Connect", position: 0), entry("Quit", position: 1)])
+        let result = MenuBarScanner.indexEntries(from: [
+            entry("Connect", position: 0), entry("Home", position: 1), entry("Connect", position: 2), work,
+        ])
+        XCTAssertEqual(result.map(\.path), [["Connect"], ["Home"], ["Connect"], ["Work", "Connect"], ["Work", "Quit"]])
+        XCTAssertEqual(result.map(\.duplicatedTitle), [[true], [false], [true], [false, false], [false, false]])
     }
 
     func testDisabledLeafIsKeptWithEnabledFlag() {
@@ -577,7 +604,8 @@ final class MenuSearchControllerTests: XCTestCase {
     }
 
     private func entry(_ path: [String], enabled: Bool = true) -> MenuIndexEntry {
-        MenuIndexEntry(path: path, positions: Array(0..<path.count), enabled: enabled, checked: false)
+        MenuIndexEntry(path: path, positions: Array(0..<path.count), enabled: enabled, checked: false,
+                       duplicatedTitle: Array(repeating: false, count: path.count))
     }
 
     private func item(_ position: Int = 0, ax: String? = nil, count: Int = 2) -> MenuItemIdentity {
@@ -880,6 +908,15 @@ final class MenuExecutionPolicyTests: XCTestCase {
         XCTAssertEqual(next(hiddenIn: .shelf, attempt: 1), .giveUp)
     }
 
+    func testMenuInteractionEndsWhenOpenedWindowCloses() {
+        let policy = StatusItemClickPolicy.self
+        XCTAssertFalse(policy.isInteractionOver(everOpened: false, openNow: false, elapsed: .milliseconds(1000)))
+        XCTAssertTrue(policy.isInteractionOver(everOpened: false, openNow: false, elapsed: .milliseconds(1600)))
+        XCTAssertFalse(policy.isInteractionOver(everOpened: true, openNow: true, elapsed: .seconds(30)))
+        XCTAssertTrue(policy.isInteractionOver(everOpened: true, openNow: false, elapsed: .milliseconds(400)))
+        XCTAssertTrue(policy.isInteractionOver(everOpened: true, openNow: true, elapsed: .seconds(601)))
+    }
+
     func testOpenedMenuIsPerformed() {
         XCTAssertEqual(next(menuOpened: true, attempt: 1), .perform)
         XCTAssertEqual(next(menuOpened: true, attempt: 2), .perform)
@@ -934,7 +971,8 @@ final class MenuSearchControllerExecutionTests: XCTestCase {
     private var settings = ShelfSettings.defaults
     private let env = FakeExecutionEnvironment()
     private let identity = MenuItemIdentity(axIdentifier: "x", position: 0, ownerItemCount: 1)
-    private let target = MenuIndexEntry(path: ["VPN", "Connect"], positions: [0, 0], enabled: true, checked: false)
+    private let target = MenuIndexEntry(path: ["VPN", "Connect"], positions: [0, 0], enabled: true, checked: false,
+                                             duplicatedTitle: [false, false])
 
     private func makeController() -> MenuSearchController {
         settings.menuSearchEnabled = true
@@ -982,7 +1020,8 @@ final class MenuSearchControllerExecutionTests: XCTestCase {
 
     func testRefusedOutcomeRecordsRefreshedEntries() async {
         let c = makeController()
-        let renamed = MenuIndexEntry(path: ["VPN", "Disconnect"], positions: [0, 0], enabled: true, checked: false)
+        let renamed = MenuIndexEntry(path: ["VPN", "Disconnect"], positions: [0, 0], enabled: true, checked: false,
+                                     duplicatedTitle: [false, false])
         env.outcome = .refused(refreshed: [renamed])
         let message = await c.execute(result)
         XCTAssertEqual(message, L("Пункт изменился, индекс обновлён. Выберите пункт снова."))
@@ -1032,6 +1071,18 @@ final class MenuSearchControllerExecutionTests: XCTestCase {
         _ = await c.execute(result)
         XCTAssertEqual(env.triggers, [.press, .forwardClick])
         XCTAssertEqual(env.performed, [target])
+    }
+
+    func testDisabledLeafHasDistinctMessageAndRefreshesIndex() async {
+        let c = makeController()
+        var off = target
+        off.enabled = false
+        env.outcome = .disabled(refreshed: [off])
+        let message = await c.execute(result)
+        XCTAssertEqual(message, L("Пункт сейчас недоступен."))
+        XCTAssertNotEqual(message, L("Пункт изменился, индекс обновлён. Выберите пункт снова."))
+        XCTAssertEqual(c.index.owners.first?.entries, [off])
+        XCTAssertEqual(env.endReveals, 1)
     }
 
     func testUnavailableOutcomeIsReportedWithoutRecording() async {
