@@ -203,6 +203,10 @@ extension MenuBarScanner {
         /// The item has a submenu that was not read (depth/budget limit or an untrustworthy level).
         /// Such an item is not a leaf and is never indexed.
         var truncated: Bool = false
+        /// This entry's level was not read completely (budget/deadline cut, children list possibly truncated
+        /// at the requested limit, or a sibling skipped for title length): a same-title sibling may be unseen,
+        /// so the index treats this level's title as duplicated (exact position required).
+        var siblingsIncomplete: Bool = false
     }
 
     /// A menu level is trustworthy only if the role of every element child was read: a failed read
@@ -241,7 +245,7 @@ extension MenuBarScanner {
                 guard result.count < MenuIndex.maxEntries else { return }
                 guard path.count < MenuIndex.maxDepth else { return }
                 let nodePath = path + [node.title], nodePositions = positions + [node.position]
-                let nodeDuplicated = duplicated + [titleCounts[node.title, default: 0] > 1]
+                let nodeDuplicated = duplicated + [titleCounts[node.title, default: 0] > 1 || node.siblingsIncomplete]
                 if node.children.isEmpty {
                     guard !node.separator, !node.truncated, !node.title.isEmpty else { continue }
                     result.append(MenuIndexEntry(path: nodePath, positions: nodePositions, enabled: node.enabled,
@@ -311,7 +315,8 @@ extension MenuBarScanner {
     private func readMenu(_ root: AXUIElement, depth: Int, remaining: inout Int, deadline: ContinuousClock.Instant, registerActions: Bool) -> Level {
         guard depth < 6, remaining > 0, ContinuousClock.now < deadline, !Task.isCancelled else { return Level(cut: true) }
         var value: CFArray?
-        let childrenError = AXUIElementCopyAttributeValues(root, kAXChildrenAttribute as CFString, 0, min(remaining, 128), &value)
+        let requested = min(remaining, 128)
+        let childrenError = AXUIElementCopyAttributeValues(root, kAXChildrenAttribute as CFString, 0, requested, &value)
         guard childrenError == .success, let children = value as? [AnyObject] else {
             return Level(childrenError: childrenError == .success ? .failure : childrenError)
         }
@@ -329,6 +334,8 @@ extension MenuBarScanner {
             guard Self.isTrustworthyLevel(roles: roles) else { return Level(cut: true, childCount: children.count) }
         }
         var itemIndex = 0, elementIndex = 0
+        // A full page may mean more children exist than were requested.
+        var incomplete = children.count >= requested
         for object in children {
             guard CFGetTypeID(object) == AXUIElementGetTypeID() else { continue }
             let child = unsafeDowncast(object, to: AXUIElement.self)
@@ -356,7 +363,7 @@ extension MenuBarScanner {
             var titleValue: CFTypeRef?
             _ = AXUIElementCopyAttributeValue(child, kAXTitleAttribute as CFString, &titleValue)
             let rawTitle = titleValue as? String ?? ""
-            guard rawTitle.utf8.count <= 4096 else { continue }
+            guard rawTitle.utf8.count <= 4096 else { incomplete = true; continue }
             let title = Self.safe(rawTitle)
             var enabledValue: CFTypeRef?
             _ = AXUIElementCopyAttributeValue(child, kAXEnabledAttribute as CFString, &enabledValue)
@@ -374,6 +381,9 @@ extension MenuBarScanner {
             if let token { menuActions[token] = (child, rawTitle) }
             level.entries.append(MenuEntry(actionID: token, title: title, enabled: enabled && (actionable || !nested.isEmpty),
                 checked: !(mark as? String ?? "").isEmpty, separator: title.isEmpty && nested.isEmpty, children: nested, position: position, truncated: truncated))
+        }
+        if incomplete || level.cut {
+            for i in level.entries.indices { level.entries[i].siblingsIncomplete = true }
         }
         return level
     }

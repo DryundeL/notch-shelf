@@ -74,7 +74,7 @@ final class MenuIndexTests: XCTestCase {
         XCTAssertFalse(index([owner("a/b")]).isValid)
         XCTAssertFalse(index([owner("")]).isValid)
         XCTAssertFalse(index([owner("pid:42")]).isValid)
-        XCTAssertFalse(MenuIndex(schemaVersion: 2, owners: []).isValid)
+        XCTAssertFalse(MenuIndex(schemaVersion: MenuIndex.schemaVersion + 1, owners: []).isValid)
     }
 
     func testValidityRejectsPathElementLimits() {
@@ -180,12 +180,12 @@ final class FileMenuIndexStoreTests: XCTestCase {
     }
 
     func testFutureSchemaIsRefused() throws {
-        try seed(Data(#"{"schemaVersion":2,"owners":[],"extra":"x"}"#.utf8))
+        try seed(Data(#"{"schemaVersion":\#(MenuIndex.schemaVersion + 1),"owners":[],"extra":"x"}"#.utf8))
         assertThrows(.unsupportedVersion) { _ = try store.load() }
     }
 
     func testDecodedButInvalidIndexIsUnreadable() throws {
-        let bad = MenuIndex(schemaVersion: 1, owners: [owner(entries: [MenuIndexEntry(
+        let bad = MenuIndex(schemaVersion: MenuIndex.schemaVersion, owners: [owner(entries: [MenuIndexEntry(
             path: ["A"], positions: [-1], enabled: true, checked: false, duplicatedTitle: [false])])])
         try seed(try JSONEncoder().encode(bad))
         assertThrows(.unreadable) { _ = try store.load() }
@@ -211,13 +211,13 @@ final class FileMenuIndexStoreTests: XCTestCase {
     }
 
     func testSaveRejectsInvalidIndex() throws {
-        let invalid = MenuIndex(schemaVersion: 1, owners: [owner(entries: Array(repeating: entry(), count: 129))])
+        let invalid = MenuIndex(schemaVersion: MenuIndex.schemaVersion, owners: [owner(entries: Array(repeating: entry(), count: 129))])
         assertThrows(.writeFailed) { try store.save(invalid) }
         XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
     }
 
     func testSaveRefusesToOverwriteFutureSchemaFile() throws {
-        let future = Data(#"{"schemaVersion":2,"owners":[]}"#.utf8)
+        let future = Data(#"{"schemaVersion":\#(MenuIndex.schemaVersion + 1),"owners":[]}"#.utf8)
         try seed(future)
         assertThrows(.unsupportedVersion) { try store.save(sample()) }
         XCTAssertEqual(try Data(contentsOf: fileURL), future)
@@ -290,7 +290,7 @@ final class MenuSearchRankingTests: XCTestCase {
 
     func testBlankAndHugeQueries() {
         let entries = (0..<128).map { entry(["Menu", "aaaa item \($0)"]) }
-        let many = MenuIndex(schemaVersion: 1, owners: (0..<64).map { i in
+        let many = MenuIndex(schemaVersion: MenuIndex.schemaVersion, owners: (0..<64).map { i in
             MenuIndexOwner(bundleID: "app\(i).x", item: MenuItemIdentity(axIdentifier: nil, position: i, ownerItemCount: 64),
                            entries: entries, observedAt: now, lastExecutedAt: [:])
         })
@@ -483,6 +483,15 @@ final class MenuSnapshotIndexTests: XCTestCase {
         ])
         XCTAssertEqual(result.map(\.path), [["Connect"], ["Home"], ["Connect"], ["Work", "Connect"], ["Work", "Quit"]])
         XCTAssertEqual(result.map(\.duplicatedTitle), [[true], [false], [true], [false, false], [false, false]])
+    }
+
+    func testIncompleteLevelRequiresExactPosition() {
+        var connect = entry("Connect", position: 4)
+        connect.siblingsIncomplete = true
+        let work = entry("Work", position: 0, children: [entry("Quit", position: 0)])
+        let result = MenuBarScanner.indexEntries(from: [connect, work])
+        XCTAssertEqual(result.map(\.path), [["Connect"], ["Work", "Quit"]])
+        XCTAssertEqual(result.map(\.duplicatedTitle), [[true], [false, false]])
     }
 
     func testDisabledLeafIsKeptWithEnabledFlag() {
@@ -716,7 +725,7 @@ final class MenuSearchControllerTests: XCTestCase {
     }
 
     func testLoadedIndexDropsExcludedOwners() {
-        store.loadResult = .success(MenuIndex(schemaVersion: 1, owners: [
+        store.loadResult = .success(MenuIndex(schemaVersion: MenuIndex.schemaVersion, owners: [
             MenuIndexOwner(bundleID: "com.a", item: item(), entries: [entry(["File"])], observedAt: t0, lastExecutedAt: [:]),
             MenuIndexOwner(bundleID: "com.b", item: item(), entries: [entry(["Edit"])], observedAt: t0, lastExecutedAt: [:]),
         ]))

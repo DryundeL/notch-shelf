@@ -28,7 +28,8 @@ struct MenuIndexOwner: Codable, Equatable, Sendable {
 }
 
 struct MenuIndex: Codable, Equatable, Sendable {
-    static let schemaVersion = 1
+    /// 2: `MenuIndexEntry.duplicatedTitle` added.
+    static let schemaVersion = 2
     static let maxPersistentOwners = 64
     static let maxEntries = 128
     static let maxDepth = 6
