@@ -17,10 +17,19 @@ final class MenuOpenObserver {
     }
 
     var onMenuOpened: ((pid_t, AXUIElement) -> Void)?
-    private var entries: [pid_t: Entry] = [:]
+    // nonisolated(unsafe) so deinit (nonisolated; `isolated deinit` needs macOS 15) can clean up.
+    // Owners are @MainActor objects, so the last release, and thus deinit, happens on the main thread.
+    nonisolated(unsafe) private var entries: [pid_t: Entry] = [:]
+
+    deinit {
+        for entry in entries.values { Self.teardown(entry) }
+    }
 
     func observe(pids: Set<pid_t>) {
-        guard AXIsProcessTrusted() else { return }
+        guard AXIsProcessTrusted() else {
+            stopAll()
+            return
+        }
         for pid in entries.keys where !pids.contains(pid) { remove(pid) }
         for pid in pids where entries[pid] == nil { add(pid) }
     }
@@ -56,6 +65,10 @@ final class MenuOpenObserver {
 
     private func remove(_ pid: pid_t) {
         guard let entry = entries.removeValue(forKey: pid) else { return }
+        Self.teardown(entry)
+    }
+
+    private nonisolated static func teardown(_ entry: Entry) {
         AXObserverRemoveNotification(entry.observer, entry.application, kAXMenuOpenedNotification as CFString)
         CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(entry.observer), .defaultMode)
         entry.box.release()
