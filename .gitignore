@@ -17,3 +17,6 @@ xcuserdata/
 
 # Diagnostic reports contain the local list of running apps and PIDs
 notch-shelf-ax-report*.txt
+
+# Agent workflow scratch
+.superpowers/
