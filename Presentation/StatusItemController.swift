@@ -739,6 +739,8 @@ extension StatusItemController: MenuExecutionEnvironment {
     func endOperation() {
         if let token = menuSearchOperation, pressTask == token { pressTask = nil }
         menuSearchOperation = nil
+        // The execute path never calls `waitUntilClosed`; do not keep the AX menu past the operation.
+        openedMenu = nil
     }
 
     func liveItems(bundleID: String) async -> [LiveStatusItem] { await scanner.liveItems(bundleID: bundleID) }
@@ -761,10 +763,10 @@ extension StatusItemController: MenuExecutionEnvironment {
 
     func endReveal() { settingsModel?.endTemporaryReveal() }
 
-    func waitForMenu(of candidateID: UUID, after trigger: MenuOpenTrigger, timeout: Duration) async -> AXElementRef? {
+    func waitForMenu(of candidateID: UUID, after trigger: MenuOpenTrigger, timeout: Duration) async -> MenuOpenResult {
         guard menuOpenObserver != nil, let model = settingsModel,
               let candidate = candidates.first(where: { $0.id == candidateID }),
-              pid(for: candidateID) == candidate.pid else { return nil }
+              pid(for: candidateID) == candidate.pid else { return .notDelivered }
         // Armed before the trigger: the notification may arrive while the press is still in flight.
         let waiter = MenuOpenWaiter(pid: candidate.pid)
         menuOpenWaiter = waiter
@@ -774,17 +776,18 @@ extension StatusItemController: MenuExecutionEnvironment {
         switch trigger {
         case .press:
             baseline = Set(clickForwarder.windows().filter { $0.pid == candidate.pid }.map(\.id))
-            guard await scanner.pressStatusItem(candidateID) else { return nil }
+            guard await scanner.pressStatusItem(candidateID) else { return .notDelivered }
         case .forwardClick:
             let revealed = model.revealedBundleID == candidate.bundleID
             guard case .success(let windows) = await sendForwardedClick(candidate, click: ShelfItemClick(), model: model,
-                                                                        requireReveal: revealed) else { return nil }
+                                                                        requireReveal: revealed) else { return .notDelivered }
             baseline = windows
         }
+        // From here on the trigger reached the app: any failure is `.delivered`, never a reason to retry.
         guard !Task.isCancelled, let menu = await waiter.wait(timeout: timeout),
-              await scanner.isMenu(menu, of: candidateID) else { return nil }
+              await scanner.isMenu(menu, of: candidateID) else { return .delivered }
         openedMenu = (menu, candidate.pid, candidate.bundleID, baseline)
-        return menu
+        return .opened(menu)
     }
 
     func perform(_ entry: MenuIndexEntry, in menu: AXElementRef) async -> MenuExecutionOutcome {

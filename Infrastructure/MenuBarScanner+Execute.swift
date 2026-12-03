@@ -13,7 +13,8 @@ struct AXElementRef: @unchecked Sendable {
 /// indexed item ends in a refusal that presses nothing.
 extension MenuBarScanner {
     /// Presses the scanned status item to open its menu. Never presses anything else.
-    /// `.cannotComplete` counts as sent: an app that enters menu tracking often answers late.
+    /// Returns true only if the press was delivered; false (no AXPress action, AXPress error) means nothing
+    /// reached the app. `.cannotComplete` counts as delivered: an app that enters menu tracking often answers late.
     func pressStatusItem(_ id: UUID) -> Bool {
         guard AXIsProcessTrusted(), !Task.isCancelled, let element = elements[id] else { return false }
         var role: CFTypeRef?

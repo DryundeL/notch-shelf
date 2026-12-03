@@ -154,6 +154,7 @@
 "Раскройте секцию строки меню и повторите." = "Expand the menu bar section and try again.";
 "Пункт изменился, индекс обновлён. Выберите пункт снова." = "The item has changed; the index was updated. Choose the item again.";
 "Меню значка не открылось. Ничего не нажато." = "The icon's menu did not open. Nothing was pressed.";
+"Значок нажат, но меню не открылось." = "The icon was pressed, but its menu did not open.";
 "Пункт выполнен." = "Item performed.";
 "Меню открыто." = "Menu opened.";
 "Меню не открылось." = "The menu did not open.";

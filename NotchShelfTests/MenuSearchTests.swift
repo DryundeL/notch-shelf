@@ -920,9 +920,9 @@ final class MenuExecutionPolicyTests: XCTestCase {
     private typealias Action = MenuExecutionPolicy.Action
 
     private func next(resolved: Bool = true, hiddenIn: HiddenPlace = .visible, hasIndexedMenu: Bool = true,
-                      menuOpened: Bool = false, attempt: Int = 0) -> Action {
+                      menuOpened: Bool = false, triggerDelivered: Bool = false, attempt: Int = 0) -> Action {
         MenuExecutionPolicy.nextAction(resolved: resolved, hiddenIn: hiddenIn, hasIndexedMenu: hasIndexedMenu,
-                                       menuOpened: menuOpened, attempt: attempt)
+                                       menuOpened: menuOpened, triggerDelivered: triggerDelivered, attempt: attempt)
     }
 
     func testUnresolvedRefusesBeforeAnyPress() {
@@ -947,6 +947,16 @@ final class MenuExecutionPolicyTests: XCTestCase {
     func testForwardOnlyWhenMenuWasIndexed() {
         XCTAssertEqual(next(hasIndexedMenu: true, attempt: 1), .forwardClick)
         XCTAssertEqual(next(hasIndexedMenu: false, attempt: 1), .giveUp)
+    }
+
+    /// A delivered AXPress may already have run the icon's primary action: never send a second trigger.
+    func testDeliveredPressWithoutMenuNeverForwardsClick() {
+        XCTAssertEqual(next(hasIndexedMenu: true, triggerDelivered: true, attempt: 1), .giveUp)
+        XCTAssertEqual(next(hasIndexedMenu: false, triggerDelivered: true, attempt: 1), .giveUp)
+    }
+
+    func testUndeliveredPressAllowsFallbackClick() {
+        XCTAssertEqual(next(hasIndexedMenu: true, triggerDelivered: false, attempt: 1), .forwardClick)
     }
 
     func testGiveUpAfterSecondAttempt() {
@@ -979,6 +989,8 @@ private final class FakeExecutionEnvironment: MenuExecutionEnvironment {
     var revealError: String?
     /// Triggers after which a menu "opens".
     var opensOn: Set<MenuOpenTrigger> = [.press]
+    /// Triggers that reach the app without opening a menu; the rest of the non-opening ones are not delivered.
+    var deliveredWithoutMenu: Set<MenuOpenTrigger> = []
     var outcome: MenuExecutionOutcome = .performed
     let menu = AXElementRef(AXUIElementCreateApplication(getpid()))
 
@@ -1001,9 +1013,10 @@ private final class FakeExecutionEnvironment: MenuExecutionEnvironment {
     func hiddenPlace(bundleID: String) -> HiddenPlace { place }
     func reveal(bundleID: String) async -> String? { reveals.append(bundleID); return revealError }
     func endReveal() { endReveals += 1 }
-    func waitForMenu(of candidateID: UUID, after trigger: MenuOpenTrigger, timeout: Duration) async -> AXElementRef? {
+    func waitForMenu(of candidateID: UUID, after trigger: MenuOpenTrigger, timeout: Duration) async -> MenuOpenResult {
         triggers.append(trigger)
-        return opensOn.contains(trigger) ? menu : nil
+        if opensOn.contains(trigger) { return .opened(menu) }
+        return deliveredWithoutMenu.contains(trigger) ? .delivered : .notDelivered
     }
     func perform(_ entry: MenuIndexEntry, in menu: AXElementRef) async -> MenuExecutionOutcome {
         performed.append(entry)
@@ -1110,6 +1123,37 @@ final class MenuSearchControllerExecutionTests: XCTestCase {
         XCTAssertEqual(env.triggers, [.press, .forwardClick])
         XCTAssertTrue(env.performed.isEmpty)
         XCTAssertEqual(env.endReveals, 1)
+    }
+
+    func testDeliveredPressWithoutMenuDoesNotClickAndSaysSo() async {
+        let c = makeController()
+        env.opensOn = []
+        env.deliveredWithoutMenu = [.press]
+        let message = await c.execute(result)
+        XCTAssertEqual(message, L("Значок нажат, но меню не открылось."))
+        XCTAssertEqual(env.triggers, [.press])
+        XCTAssertTrue(env.performed.isEmpty)
+        XCTAssertEqual(env.endReveals, 1)
+    }
+
+    func testDeliveredFallbackClickWithoutMenuSaysPressed() async {
+        let c = makeController()
+        env.opensOn = []
+        env.deliveredWithoutMenu = [.forwardClick]
+        let message = await c.execute(result)
+        XCTAssertEqual(message, L("Значок нажат, но меню не открылось."))
+        XCTAssertEqual(env.triggers, [.press, .forwardClick])
+        XCTAssertTrue(env.performed.isEmpty)
+    }
+
+    func testOpenMenuDeliveredWithoutMenuSaysPressed() async {
+        let c = makeController()
+        env.opensOn = []
+        env.deliveredWithoutMenu = [.press]
+        let candidate = MenuBarScanner.Candidate(id: UUID(), pid: 42, bundleID: "com.b", label: "B")
+        let message = await c.openMenu(of: candidate)
+        XCTAssertEqual(message, L("Значок нажат, но меню не открылось."))
+        XCTAssertEqual(env.triggers, [.press])
     }
 
     func testForwardedClickOpensMenu() async {

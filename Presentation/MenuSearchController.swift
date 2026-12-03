@@ -26,6 +26,16 @@ enum MenuOpenTrigger: Hashable, Sendable {
     case forwardClick
 }
 
+/// Result of one open attempt. `delivered` vs `notDelivered` decides whether a fallback is allowed:
+/// once a trigger reached the app it may have run the icon's primary action, so nothing is sent again.
+enum MenuOpenResult {
+    case opened(AXElementRef)
+    /// The press/click reached the app, but no menu of the item appeared in time.
+    case delivered
+    /// Nothing was sent: no AXPress action, AXPress failed, or the click could not be posted.
+    case notDelivered
+}
+
 /// Side effects needed to execute an indexed item. Implemented by `StatusItemController`;
 /// tests use a fake.
 @MainActor
@@ -42,8 +52,8 @@ protocol MenuExecutionEnvironment: AnyObject {
     /// Ends a temporary reveal; a no-op if nothing is revealed.
     func endReveal()
     /// Arms a one-shot wait for a menu of this status item, fires `trigger`, waits up to `timeout`.
-    /// Returns only a menu that belongs to the item.
-    func waitForMenu(of candidateID: UUID, after trigger: MenuOpenTrigger, timeout: Duration) async -> AXElementRef?
+    /// `.opened` carries only a menu that belongs to the item.
+    func waitForMenu(of candidateID: UUID, after trigger: MenuOpenTrigger, timeout: Duration) async -> MenuOpenResult
     func perform(_ entry: MenuIndexEntry, in menu: AXElementRef) async -> MenuExecutionOutcome
     /// Returns once the menu has closed (bounded).
     func waitUntilClosed(_ menu: AXElementRef) async
@@ -287,7 +297,7 @@ final class MenuSearchController {
     }
 
     private struct OpenFailure: Error {
-        enum Kind { case changed, section, reveal, didNotOpen, cancelled }
+        enum Kind { case changed, section, reveal, didNotOpen, pressedNoMenu, cancelled }
         let kind: Kind
         let message: String
     }
@@ -299,10 +309,12 @@ final class MenuSearchController {
         var revealed = false
         var attempt = 0
         var menu: AXElementRef?
+        var delivered = false
         while true {
             guard !Task.isCancelled else { return (.failure(OpenFailure(kind: .cancelled, message: L("Операция отменена."))), revealed) }
             let action = MenuExecutionPolicy.nextAction(resolved: resolved && candidateID != nil, hiddenIn: place,
-                                                        hasIndexedMenu: hasIndexedMenu, menuOpened: menu != nil, attempt: attempt)
+                                                        hasIndexedMenu: hasIndexedMenu, menuOpened: menu != nil,
+                                                        triggerDelivered: delivered, attempt: attempt)
             switch action {
             case .refuseChanged:
                 return (.failure(OpenFailure(kind: .changed, message: L("Значок изменился. Откройте его меню, чтобы обновить индекс."))), revealed)
@@ -317,15 +329,25 @@ final class MenuSearchController {
             case .press, .forwardClick:
                 guard let candidateID else { return (.failure(OpenFailure(kind: .changed, message: L("Значок изменился. Откройте его меню, чтобы обновить индекс."))), revealed) }
                 attempt += 1
-                menu = await environment.waitForMenu(of: candidateID, after: action == .press ? .press : .forwardClick,
-                                                     timeout: .seconds(1))
+                switch await environment.waitForMenu(of: candidateID, after: action == .press ? .press : .forwardClick,
+                                                     timeout: .seconds(1)) {
+                case .opened(let opened): menu = opened
+                case .delivered: delivered = true
+                case .notDelivered: break
+                }
             case .perform:
-                guard let menu else { return (.failure(OpenFailure(kind: .didNotOpen, message: L("Меню значка не открылось. Ничего не нажато."))), revealed) }
+                guard let menu else { return (.failure(Self.didNotOpen(delivered: delivered)), revealed) }
                 return (.success(menu), revealed)
             case .giveUp:
-                return (.failure(OpenFailure(kind: .didNotOpen, message: L("Меню значка не открылось. Ничего не нажато."))), revealed)
+                return (.failure(Self.didNotOpen(delivered: delivered)), revealed)
             }
         }
+    }
+
+    /// Honest about whether the icon was actually pressed: a delivered trigger may have run its action.
+    private static func didNotOpen(delivered: Bool) -> OpenFailure {
+        OpenFailure(kind: delivered ? .pressedNoMenu : .didNotOpen,
+                    message: delivered ? L("Значок нажат, но меню не открылось.") : L("Меню значка не открылось. Ничего не нажато."))
     }
 
     private func isExecutable(_ bundleID: String) -> Bool {

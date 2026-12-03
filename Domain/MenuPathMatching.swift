@@ -97,14 +97,19 @@ enum MenuExecutionPolicy {
     ///   - resolved: the stored item maps unambiguously to a live status item of a running owner.
     ///   - hiddenIn: current state; after a successful reveal the caller passes `.visible`.
     ///   - hasIndexedMenu: a menu of this item was observed before (gates the synthetic-click fallback).
+    ///   - menuOpened: the owner's menu is confirmed open.
+    ///   - triggerDelivered: an earlier attempt reached the app (AXPress returned `.success`/`.cannotComplete`,
+    ///     or a click was posted). The app may already have run the icon's primary action, so no second
+    ///     trigger is sent: the fallback click is only for a press that was never delivered.
     ///   - attempt: number of open attempts (press, forwarded click) already made.
-    static func nextAction(resolved: Bool, hiddenIn: HiddenPlace, hasIndexedMenu: Bool, menuOpened: Bool, attempt: Int) -> Action {
+    static func nextAction(resolved: Bool, hiddenIn: HiddenPlace, hasIndexedMenu: Bool, menuOpened: Bool,
+                           triggerDelivered: Bool, attempt: Int) -> Action {
         guard resolved else { return .refuseChanged }
         if hiddenIn == .section { return .refuseSection }
         if menuOpened { return .perform }
         if hiddenIn == .shelf { return attempt <= 0 ? .reveal : .giveUp }
         if attempt <= 0 { return .press }
-        if attempt == 1 && hasIndexedMenu { return .forwardClick }
+        if attempt == 1 && hasIndexedMenu && !triggerDelivered { return .forwardClick }
         return .giveUp
     }
 }
