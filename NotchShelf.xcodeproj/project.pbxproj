@@ -16,6 +16,28 @@
 "AA0011223344556677889922" = { "isa" = "PBXBuildFile"; "fileRef" = "AA0011223344556677889921"; };
 "AA0011223344556677889931" = { "isa" = "PBXFileReference"; "lastKnownFileType" = "sourcecode.swift"; "path" = "StatusItemClickPolicy.swift"; "sourceTree" = "<group>"; };
 "AA0011223344556677889932" = { "isa" = "PBXBuildFile"; "fileRef" = "AA0011223344556677889931"; };
+"AA0011223344556677889981" = { "isa" = "PBXFileReference"; "lastKnownFileType" = "sourcecode.swift"; "path" = "MenuIndexStore.swift"; "sourceTree" = "<group>"; };
+"AA0011223344556677889A01" = { "isa" = "PBXFileReference"; "lastKnownFileType" = "sourcecode.swift"; "path" = "GlobalHotKey.swift"; "sourceTree" = "<group>"; };
+"AA0011223344556677889A11" = { "isa" = "PBXFileReference"; "lastKnownFileType" = "sourcecode.swift"; "path" = "MenuOpenObserver.swift"; "sourceTree" = "<group>"; };
+"AA0011223344556677889A12" = { "isa" = "PBXFileReference"; "lastKnownFileType" = "sourcecode.swift"; "path" = "MenuBarScanner+Execute.swift"; "sourceTree" = "<group>"; };
+"AA0011223344556677889991" = { "isa" = "PBXFileReference"; "lastKnownFileType" = "sourcecode.swift"; "path" = "FileMenuIndexStore.swift"; "sourceTree" = "<group>"; };
+"AA0011223344556677889982" = { "isa" = "PBXBuildFile"; "fileRef" = "AA0011223344556677889981"; };
+"AA0011223344556677889BB1" = { "isa" = "PBXBuildFile"; "fileRef" = "AA0011223344556677889A01"; };
+"AA0011223344556677889BB2" = { "isa" = "PBXBuildFile"; "fileRef" = "AA0011223344556677889A11"; };
+"AA0011223344556677889BB3" = { "isa" = "PBXBuildFile"; "fileRef" = "AA0011223344556677889A12"; };
+"AA0011223344556677889992" = { "isa" = "PBXBuildFile"; "fileRef" = "AA0011223344556677889991"; };
+"AA0011223344556677889941" = { "isa" = "PBXFileReference"; "lastKnownFileType" = "sourcecode.swift"; "path" = "MenuIndex.swift"; "sourceTree" = "<group>"; };
+"AA0011223344556677889942" = { "isa" = "PBXBuildFile"; "fileRef" = "AA0011223344556677889941"; };
+"AA0011223344556677889961" = { "isa" = "PBXFileReference"; "lastKnownFileType" = "sourcecode.swift"; "path" = "MenuSearchRanking.swift"; "sourceTree" = "<group>"; };
+"AA0011223344556677889971" = { "isa" = "PBXFileReference"; "lastKnownFileType" = "sourcecode.swift"; "path" = "MenuPathMatching.swift"; "sourceTree" = "<group>"; };
+"AA0011223344556677889962" = { "isa" = "PBXBuildFile"; "fileRef" = "AA0011223344556677889961"; };
+"AA0011223344556677889972" = { "isa" = "PBXBuildFile"; "fileRef" = "AA0011223344556677889971"; };
+"AA0011223344556677889C01" = { "isa" = "PBXFileReference"; "lastKnownFileType" = "sourcecode.swift"; "path" = "MenuSearchController.swift"; "sourceTree" = "<group>"; };
+"AA0011223344556677889C02" = { "isa" = "PBXBuildFile"; "fileRef" = "AA0011223344556677889C01"; };
+"AA0011223344556677889D01" = { "isa" = "PBXFileReference"; "lastKnownFileType" = "sourcecode.swift"; "path" = "MenuSearchView.swift"; "sourceTree" = "<group>"; };
+"AA0011223344556677889D02" = { "isa" = "PBXBuildFile"; "fileRef" = "AA0011223344556677889D01"; };
+"AA0011223344556677889951" = { "isa" = "PBXFileReference"; "lastKnownFileType" = "sourcecode.swift"; "path" = "MenuSearchTests.swift"; "sourceTree" = "<group>"; };
+"AA0011223344556677889952" = { "isa" = "PBXBuildFile"; "fileRef" = "AA0011223344556677889951"; };
 "AA0011223344556677889911" = { "isa" = "PBXFileReference"; "lastKnownFileType" = "sourcecode.swift"; "path" = "MenuBarResourceIconProvider.swift"; "sourceTree" = "<group>"; };
 "AA0011223344556677889912" = { "isa" = "PBXBuildFile"; "fileRef" = "AA0011223344556677889911"; };
 
@@ -318,6 +340,7 @@
 			"isa" = "PBXGroup";
 			"children" = (
 				"EB9F7FF3C15353F9BE4ECD67",
+				"AA0011223344556677889951",
 			);
 			"sourceTree" = "<group>";
 		};
@@ -326,6 +349,7 @@
 			"buildActionMask" = "2147483647";
 			"files" = (
 				"76965466A7C950F7F23C28A1",
+				"AA0011223344556677889952",
 			);
 			"runOnlyForDeploymentPostprocessing" = "0";
 		};
@@ -383,6 +407,9 @@
 				"41FF92B612FA4834F9992870",
 				"45617C6AE39EE8F2EF83670C",
 "AA0011223344556677889931",
+"AA0011223344556677889941",
+"AA0011223344556677889961",
+"AA0011223344556677889971",
 			);
 			"sourceTree" = "<group>";
 		};
@@ -399,6 +426,8 @@
 				"735D8F9D00D9AEF8AB69A83E",
 				"0ED7E0739AD18047F4F24FE7",
 				"78E7FF613F58787045C63CA3",
+"AA0011223344556677889C01",
+"AA0011223344556677889D01",
 			);
 			"sourceTree" = "<group>";
 		};
@@ -545,6 +574,10 @@
 "CC1122334455667788990001",
 "AABBCCDDEEFF001122334401",
 				"1E98FF18A653EEF1516D48EE",
+"AA0011223344556677889991",
+"AA0011223344556677889A01",
+"AA0011223344556677889A11",
+"AA0011223344556677889A12",
 			);
 			"sourceTree" = "<group>";
 		};
@@ -690,6 +723,7 @@
 			"children" = (
 				"4F197655B891BE7D8F1976BF",
 				"DE80A4F9FF499BDA1FE15749",
+"AA0011223344556677889981",
 			);
 			"sourceTree" = "<group>";
 		};
@@ -702,6 +736,16 @@
 "AA0011223344556677889912",
 "AA0011223344556677889922",
 "AA0011223344556677889932",
+"AA0011223344556677889942",
+"AA0011223344556677889962",
+"AA0011223344556677889972",
+"AA0011223344556677889982",
+"AA0011223344556677889992",
+"AA0011223344556677889C02",
+"AA0011223344556677889D02",
+"AA0011223344556677889BB1",
+"AA0011223344556677889BB2",
+"AA0011223344556677889BB3",
 "CC1122334455667788990002",
 "AABBCCDDEEFF001122334402",
 				"5244BB32AF0D3347EDA5AF59",
