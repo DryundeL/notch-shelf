@@ -765,6 +765,50 @@ final class MenuSearchControllerTests: XCTestCase {
         XCTAssertEqual(store.saves.last?.owners.map(\.bundleID), ["com.a", "com.b"])
     }
 
+    func testExclusionWhileRevokedPurgesOnlyThatAppFromFile() {
+        let c = makeController()
+        c.record(bundleID: "com.a", item: item(), entries: [entry(["File"])])
+        c.record(bundleID: "com.b", item: item(), entries: [entry(["Edit"])])
+        c.flushPendingSave()
+        store.loadResult = .success(store.saves[0])
+        c.accessibilityRevoked()
+        settings.menuIndexExcludedBundleIDs = ["com.a"]
+        c.settingsChanged()
+        c.flushPendingSave()
+        XCTAssertEqual(store.saves.count, 2)
+        XCTAssertEqual(store.saves.last?.owners.map(\.bundleID), ["com.b"])
+        XCTAssertEqual(c.index, .empty, "memory stays empty until access is granted again")
+        XCTAssertEqual(store.deletes, 0)
+
+        // Same exclusions again: nothing new to purge, no write.
+        c.settingsChanged()
+        XCTAssertEqual(store.saves.count, 2)
+    }
+
+    func testExclusionWhileRevokedNeverWritesAfterLoadFailure() {
+        store.loadResult = .failure(.unreadable)
+        let c = makeController()
+        c.loadPersisted()
+        c.accessibilityRevoked()
+        settings.menuIndexExcludedBundleIDs = ["com.a"]
+        c.settingsChanged()
+        XCTAssertTrue(store.saves.isEmpty)
+    }
+
+    func testLoadRewritesFileWithoutExcludedApps() {
+        var file = MenuIndex.empty
+        let owner = { (id: String) in MenuIndexOwner(bundleID: id, item: self.item(), entries: [self.entry(["File"])],
+                                                     observedAt: self.t0, lastExecutedAt: [:]) }
+        file = file.replacing(owner("com.a")).replacing(owner("com.b"))
+        store.loadResult = .success(file)
+        settings.menuIndexExcludedBundleIDs = ["com.a"]
+        let c = makeController()
+        c.loadPersisted()
+        c.flushPendingSave()
+        XCTAssertEqual(c.index.owners.map(\.bundleID), ["com.b"])
+        XCTAssertEqual(store.saves.last?.owners.map(\.bundleID), ["com.b"])
+    }
+
     func testUnrelatedSettingsChangeDoesNotRewriteFile() {
         let c = makeController()
         c.record(bundleID: "com.a", item: item(), entries: [entry(["File"])])
@@ -1121,6 +1165,8 @@ private final class FakeExecutionEnvironment: MenuExecutionEnvironment {
     /// Triggers that reach the app without opening a menu; the rest of the non-opening ones are not delivered.
     var deliveredWithoutMenu: Set<MenuOpenTrigger> = []
     var outcome: MenuExecutionOutcome = .performed
+    /// Cancels the running operation right after the trigger, as a user's Esc would.
+    var cancelAfterTrigger = false
     let menu = AXElementRef(AXUIElementCreateApplication(getpid()))
 
     private(set) var triggers: [MenuOpenTrigger] = []
@@ -1144,6 +1190,7 @@ private final class FakeExecutionEnvironment: MenuExecutionEnvironment {
     func endReveal() { endReveals += 1 }
     func waitForMenu(of candidateID: UUID, after trigger: MenuOpenTrigger, timeout: Duration) async -> MenuOpenResult {
         triggers.append(trigger)
+        if cancelAfterTrigger { withUnsafeCurrentTask { $0?.cancel() } }
         if opensOn.contains(trigger) { return .opened(menu) }
         return deliveredWithoutMenu.contains(trigger) ? .delivered : .notDelivered
     }
@@ -1263,6 +1310,26 @@ final class MenuSearchControllerExecutionTests: XCTestCase {
         XCTAssertEqual(env.triggers, [.press])
         XCTAssertTrue(env.performed.isEmpty)
         XCTAssertEqual(env.endReveals, 1)
+    }
+
+    func testCancelAfterDeliveredPressSaysIconWasPressed() async {
+        let c = makeController()
+        env.opensOn = []
+        env.deliveredWithoutMenu = [.press]
+        env.cancelAfterTrigger = true
+        let message = await c.execute(result)
+        XCTAssertEqual(message, L("Значок нажат, операция отменена."))
+        XCTAssertEqual(env.triggers, [.press])
+        XCTAssertTrue(env.performed.isEmpty)
+    }
+
+    func testCancelBeforeDeliveryKeepsPlainCancelMessage() async {
+        let c = makeController()
+        env.opensOn = []
+        env.cancelAfterTrigger = true
+        let message = await c.execute(result)
+        XCTAssertEqual(message, L("Операция отменена."))
+        XCTAssertTrue(env.performed.isEmpty)
     }
 
     func testDeliveredFallbackClickWithoutMenuSaysPressed() async {

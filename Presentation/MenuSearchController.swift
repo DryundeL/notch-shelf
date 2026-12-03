@@ -77,7 +77,11 @@ final class MenuSearchController {
     /// (spec), so nothing is saved until `loadPersisted()` or `clear()` brings memory and file back in sync.
     private var revoked = false
     /// Persistence setting as of the last `settingsChanged()`; turning it on saves the in-memory index.
+    /// Seeded in `init`, so `settings` must already return the user's settings when the controller is built.
     private var persistenceEnabled: Bool
+    /// Exclusions as of the last `settingsChanged()`: newly excluded apps are purged from the file
+    /// even while `revoked` keeps memory and file apart.
+    private var excludedBundleIDs: Set<String>
     /// Bumped by `clear()` and `accessibilityRevoked()` to abort an in-flight refresh.
     private var generation = 0
 
@@ -100,7 +104,9 @@ final class MenuSearchController {
         self.now = now
         self.appName = appName
         self.saveDelay = saveDelay
-        self.persistenceEnabled = settings().menuIndexPersistenceEnabled
+        let initial = settings()
+        self.persistenceEnabled = initial.menuIndexPersistenceEnabled
+        self.excludedBundleIDs = Set(initial.menuIndexExcludedBundleIDs)
     }
 
     // MARK: Lifecycle
@@ -113,7 +119,10 @@ final class MenuSearchController {
         guard current.menuIndexPersistenceEnabled, let store else { return }
         do {
             let excluded = Set(current.menuIndexExcludedBundleIDs)
-            index = excluded.reduce(try store.load()) { $0.removing(bundleID: $1) }
+            let loaded = try store.load()
+            index = excluded.reduce(loaded) { $0.removing(bundleID: $1) }
+            // Apps excluded while the file was not loaded leave the file now, not at the next unrelated save.
+            if index != loaded { scheduleSave() }
         } catch {
             index = .empty
             storageError = error as? MenuIndexStoreError ?? .unreadable
@@ -210,6 +219,10 @@ final class MenuSearchController {
         let current = settings()
         let persistenceTurnedOn = current.menuIndexPersistenceEnabled && !persistenceEnabled
         persistenceEnabled = current.menuIndexPersistenceEnabled
+        let excluded = Set(current.menuIndexExcludedBundleIDs)
+        let newlyExcluded = excluded.subtracting(excludedBundleIDs)
+        excludedBundleIDs = excluded
+        if revoked, !newlyExcluded.isEmpty { purgeFile(of: newlyExcluded, keeping: excluded) }
         if !current.menuIndexPersistenceEnabled {
             saveTask?.cancel()
             saveTask = nil
@@ -284,8 +297,6 @@ final class MenuSearchController {
             return L("Пункт сейчас недоступен.")
         case .itemNotFound:
             return L("Значок изменился. Откройте его меню, чтобы обновить индекс.")
-        case .menuDidNotOpen:
-            return L("Меню значка не открылось. Ничего не нажато.")
         case .unavailable(let message):
             return message
         }
@@ -327,7 +338,10 @@ final class MenuSearchController {
         var menu: AXElementRef?
         var delivered = false
         while true {
-            guard !Task.isCancelled else { return (.failure(OpenFailure(kind: .cancelled, message: L("Операция отменена."))), revealed) }
+            guard !Task.isCancelled else {
+                let message = delivered ? L("Значок нажат, операция отменена.") : L("Операция отменена.")
+                return (.failure(OpenFailure(kind: .cancelled, message: message)), revealed)
+            }
             let action = MenuExecutionPolicy.nextAction(resolved: resolved && candidateID != nil, hiddenIn: place,
                                                         hasIndexedMenu: hasIndexedMenu, menuOpened: menu != nil,
                                                         triggerDelivered: delivered, attempt: attempt)
@@ -397,6 +411,20 @@ final class MenuSearchController {
         do {
             try store.save(index.persistable(excluding: Set(current.menuIndexExcludedBundleIDs)))
             storageError = nil
+        } catch {
+            storageError = error as? MenuIndexStoreError ?? .writeFailed
+        }
+    }
+
+    /// While revoked memory is empty, so excluded apps are removed from the file itself. Only removal:
+    /// nothing else in the file changes, and a load failure blocks it like any other write.
+    private func purgeFile(of bundleIDs: Set<String>, keeping excluded: Set<String>) {
+        guard let store, settings().menuIndexPersistenceEnabled, !loadFailed else { return }
+        do {
+            let file = try store.load()
+            let pruned = bundleIDs.reduce(file) { $0.removing(bundleID: $1) }
+            guard pruned != file else { return }
+            try store.save(pruned.persistable(excluding: excluded))
         } catch {
             storageError = error as? MenuIndexStoreError ?? .writeFailed
         }

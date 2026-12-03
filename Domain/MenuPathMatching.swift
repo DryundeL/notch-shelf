@@ -74,7 +74,6 @@ enum MenuExecutionOutcome: Equatable, Sendable {
     /// from the menu that was actually open.
     case refused(refreshed: [MenuIndexEntry])
     case itemNotFound
-    case menuDidNotOpen
     /// The path matched but the leaf is disabled now; nothing was pressed, the menu was closed.
     case disabled(refreshed: [MenuIndexEntry])
     case unavailable(String)
