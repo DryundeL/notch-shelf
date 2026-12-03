@@ -73,6 +73,11 @@ final class MenuSearchController {
     /// After a load failure nothing is saved or deleted until `clear()`,
     /// so a corrupt or foreign file is never overwritten silently.
     private var loadFailed = false
+    /// Set by `accessibilityRevoked()`: the in-memory index was emptied, but the file must stay as it is
+    /// (spec), so nothing is saved until `loadPersisted()` or `clear()` brings memory and file back in sync.
+    private var revoked = false
+    /// Persistence setting as of the last `settingsChanged()`; turning it on saves the in-memory index.
+    private var persistenceEnabled: Bool
     /// Bumped by `clear()` and `accessibilityRevoked()` to abort an in-flight refresh.
     private var generation = 0
 
@@ -95,12 +100,16 @@ final class MenuSearchController {
         self.now = now
         self.appName = appName
         self.saveDelay = saveDelay
+        self.persistenceEnabled = settings().menuIndexPersistenceEnabled
     }
 
     // MARK: Lifecycle
 
     func loadPersisted() {
         let current = settings()
+        // Any load attempt ends the revoked state: either memory is reloaded from the file, or a load
+        // failure blocks writes by itself, or persistence is off and there is no file to protect.
+        revoked = false
         guard current.menuIndexPersistenceEnabled, let store else { return }
         do {
             let excluded = Set(current.menuIndexExcludedBundleIDs)
@@ -119,7 +128,7 @@ final class MenuSearchController {
     func refreshFromCandidates(onlyNewOrUnindexed: Bool = false) async {
         let started = generation
         let found = await source.candidates()
-        guard generation == started else { return }
+        guard generation == started, !Task.isCancelled, settings().menuSearchEnabled else { return }
         let previous = candidates
         candidates = found
         for candidate in found {
@@ -134,7 +143,8 @@ final class MenuSearchController {
                 if known && indexed { continue }
             }
             let entries = await source.indexSnapshot(candidate.id)
-            guard generation == started else { return }
+            // A snapshot read before a cancel, a revoke or disabling search is never recorded.
+            guard generation == started, !Task.isCancelled, settings().menuSearchEnabled else { return }
             // Empty means a lazy menu: keep what was learned earlier.
             guard !entries.isEmpty else { continue }
             record(bundleID: candidate.bundleID, item: candidate.identity, entries: entries)
@@ -187,7 +197,7 @@ final class MenuSearchController {
     func markExecuted(_ result: MenuSearchResult) {
         guard let i = index.owners.firstIndex(where: { $0.bundleID == result.bundleID && $0.item == result.item }) else { return }
         let key = MenuIndexOwner.executionKey(result.entry.path)
-        guard key.count <= MenuIndex.maxExecutionKeyLength else { return }
+        guard MenuIndex.isValidExecutionKey(key) else { return }
         index.owners[i].lastExecutedAt[key] = now()
         if index.owners[i].lastExecutedAt.count > MenuIndex.maxEntries,
            let oldest = index.owners[i].lastExecutedAt.min(by: { $0.value < $1.value })?.key {
@@ -198,13 +208,17 @@ final class MenuSearchController {
 
     func settingsChanged() {
         let current = settings()
+        let persistenceTurnedOn = current.menuIndexPersistenceEnabled && !persistenceEnabled
+        persistenceEnabled = current.menuIndexPersistenceEnabled
         if !current.menuIndexPersistenceEnabled {
             saveTask?.cancel()
             saveTask = nil
             if !loadFailed { deleteFile() }
         }
+        let before = index
         for id in current.menuIndexExcludedBundleIDs { index = index.removing(bundleID: id) }
-        scheduleSave()
+        // Unrelated settings changes must not rewrite the file.
+        if index != before || persistenceTurnedOn { scheduleSave() }
     }
 
     /// Explicit user action: the only way out of a storage error.
@@ -215,12 +229,14 @@ final class MenuSearchController {
         index = .empty
         storageError = nil
         loadFailed = false
+        revoked = false
         deleteFile()
     }
 
     func accessibilityRevoked() {
         saveTask?.cancel()
         saveTask = nil
+        revoked = true
         generation += 1
         index = .empty
         candidates = []
@@ -364,7 +380,7 @@ final class MenuSearchController {
 
     private func scheduleSave() {
         let current = settings()
-        guard store != nil, current.menuIndexPersistenceEnabled, !loadFailed else { return }
+        guard store != nil, current.menuIndexPersistenceEnabled, !loadFailed, !revoked else { return }
         saveTask?.cancel()
         let delay = saveDelay
         saveTask = Task { [weak self] in
@@ -377,7 +393,7 @@ final class MenuSearchController {
 
     private func performSave() {
         let current = settings()
-        guard let store, current.menuIndexPersistenceEnabled, !loadFailed else { return }
+        guard let store, current.menuIndexPersistenceEnabled, !loadFailed, !revoked else { return }
         do {
             try store.save(index.persistable(excluding: Set(current.menuIndexExcludedBundleIDs)))
             storageError = nil

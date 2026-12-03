@@ -37,8 +37,9 @@ struct ShelfSettings: Codable, Equatable, Sendable {
     var menuBarSectionBundleIDs: [String] = []
     var perDisplayModes: [String: DisplayMode] = [:]
     var menuSearchEnabled = true
-    // keyCode 49 = kVK_Space; 0x1000 | 0x0800 = controlKey | optionKey.
-    var menuSearchHotKey = HotKey(keyCode: 49, carbonModifiers: 0x1000 | 0x0800)
+    // ⌃⌥⌘Space: keyCode 49 = kVK_Space; 0x1000 | 0x0800 | 0x0100 = controlKey | optionKey | cmdKey.
+    // ⌃⌥Space is taken by macOS ("Select next source in Input menu").
+    var menuSearchHotKey = HotKey(keyCode: 49, carbonModifiers: 0x1000 | 0x0800 | 0x0100)
     var menuIndexPersistenceEnabled = true
     var menuIndexExcludedBundleIDs: [String] = []
     let schemaVersion: Int

@@ -993,7 +993,16 @@ extension StatusItemController {
         }
     }
 
+    /// Clearing also ends activation: indexing stays off until the next hot key press, so the index
+    /// does not refill by itself right after «Очистить индекс».
     fileprivate func clearMenuIndex() {
+        menuSearchActivated = false
+        pendingFullIndexRefresh = false
+        indexRefreshTask?.cancel()
+        indexRefreshTask = nil
+        menuRecordTask?.cancel()
+        menuRecordTask = nil
+        updateMenuObservation()
         menuSearch.clear()
         syncMenuIndexStorageError()
         refreshVisibleSearch()

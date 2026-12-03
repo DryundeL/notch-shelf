@@ -46,7 +46,7 @@ final class FileMenuIndexStore: MenuIndexStore {
         } catch { throw MenuIndexStoreError.writeFailed }
 
         let temp = directory.appendingPathComponent(".\(Self.fileName).\(UUID().uuidString).tmp")
-        let fd = open(temp.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
+        let fd = open(temp.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw MenuIndexStoreError.writeFailed }
         var committed = false
         defer { if !committed { unlink(temp.path) } }
@@ -80,8 +80,10 @@ final class FileMenuIndexStore: MenuIndexStore {
 
     /// Returns nil when the file does not exist. The file is opened with O_NOFOLLOW and all checks
     /// run on the open descriptor, so they cannot be raced by swapping the path afterwards.
+    /// O_NONBLOCK keeps `open` from hanging on a FIFO planted at the path; it is cleared once the
+    /// descriptor is known to be a regular file.
     private func readVerifiedFile() throws -> Data? {
-        let fd = open(fileURL.path, O_RDONLY | O_NOFOLLOW)
+        let fd = open(fileURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         if fd < 0 {
             switch errno {
             case ENOENT: return nil
@@ -98,6 +100,8 @@ final class FileMenuIndexStore: MenuIndexStore {
             throw MenuIndexStoreError.insecurePermissions
         }
         guard info.st_size <= Self.maximumFileSize else { throw MenuIndexStoreError.unreadable }
+        let flags = fcntl(fd, F_GETFL)
+        guard flags >= 0, fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) == 0 else { throw MenuIndexStoreError.unreadable }
         guard let data = try? handle.read(upToCount: Self.maximumFileSize + 1),
               data.count <= Self.maximumFileSize else { throw MenuIndexStoreError.unreadable }
         return data

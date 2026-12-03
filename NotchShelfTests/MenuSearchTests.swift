@@ -45,6 +45,32 @@ final class MenuIndexTests: XCTestCase {
         XCTAssertEqual(result.owners.map(\.bundleID), ["a.app"])
     }
 
+    func testPersistableDropsOnlyInvalidOwnersAndEntries() {
+        var badIdentifier = owner("b.app")
+        badIdentifier.item.axIdentifier = String(repeating: "x", count: 129)
+        let good = entry(["Edit", "Copy"])
+        let mixed = owner("c.app", entries: [good, entry(["File", ""]), entry((0..<7).map { "m\($0)" })])
+        var badKey = owner("d.app")
+        badKey.lastExecutedAt = [String(repeating: "k", count: MenuIndex.maxExecutionKeyLength + 1): Date(timeIntervalSince1970: 0)]
+        let result = index([owner("a/b"), owner("a.app"), badIdentifier, mixed, badKey]).persistable(excluding: [])
+        XCTAssertTrue(result.isValid)
+        XCTAssertEqual(Set(result.owners.map(\.bundleID)), ["a.app", "c.app", "d.app"])
+        XCTAssertEqual(result.owners.first { $0.bundleID == "c.app" }?.entries, [good])
+        XCTAssertEqual(result.owners.first { $0.bundleID == "d.app" }?.lastExecutedAt, [:])
+    }
+
+    func testClampedIdentifierFitsValidationAtCharacterBoundary() {
+        let cyrillic = String(repeating: "я", count: 128)
+        let clamped = MenuIndex.clampedIdentifier(cyrillic)
+        XCTAssertEqual(clamped, String(repeating: "я", count: 64))
+        XCTAssertEqual(MenuIndex.clampedIdentifier("ab" + String(repeating: "я", count: 63) + "z"),
+                       "ab" + String(repeating: "я", count: 63))
+        XCTAssertEqual(MenuIndex.clampedIdentifier("short"), "short")
+        var long = owner("a.app")
+        long.item.axIdentifier = clamped
+        XCTAssertTrue(index([long]).isValid)
+    }
+
     func testPersistableKeepsNewest64() {
         let owners = (0..<70).map { owner("app\($0).x", observedAt: Date(timeIntervalSince1970: Double($0))) }
         let result = index(owners).persistable(excluding: [])
@@ -160,6 +186,24 @@ final class FileMenuIndexStoreTests: XCTestCase {
         let dir = try FileManager.default.attributesOfItem(atPath: directory.path)
         XCTAssertEqual((dir[.posixPermissions] as? NSNumber)?.intValue, 0o700)
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), ["menu-index.json"])
+    }
+
+    func testCyrillicLongIdentifierPersists() throws {
+        var cyrillic = owner()
+        cyrillic.item.axIdentifier = MenuIndex.clampedIdentifier(String(repeating: "Ж", count: 128))
+        var invalid = owner()
+        invalid.bundleID = "b.app"
+        invalid.item.axIdentifier = String(repeating: "Ж", count: 128)
+        let index = MenuIndex(schemaVersion: MenuIndex.schemaVersion, owners: [cyrillic, invalid]).persistable(excluding: [])
+        try store.save(index)
+        XCTAssertEqual(try store.load().owners, [cyrillic])
+    }
+
+    func testFifoAtIndexPathIsRefusedWithoutBlocking() throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        XCTAssertEqual(mkfifo(fileURL.path, 0o600), 0)
+        assertThrows(.insecurePermissions) { _ = try store.load() }
     }
 
     func testSaveOverwritesExisting() throws {
@@ -410,7 +454,9 @@ final class MenuSearchSettingsTests: XCTestCase {
         """
         let settings = try JSONDecoder().decode(ShelfSettings.self, from: Data(json.utf8))
         XCTAssertTrue(settings.menuSearchEnabled)
-        XCTAssertEqual(settings.menuSearchHotKey, HotKey(keyCode: 49, carbonModifiers: 0x1000 | 0x0800))
+        // ⌃⌥⌘Space: ⌃⌥Space is the system "Select next source in Input menu" shortcut.
+        XCTAssertEqual(settings.menuSearchHotKey, HotKey(keyCode: 49, carbonModifiers: 0x1000 | 0x0800 | 0x0100))
+        XCTAssertEqual(settings.menuSearchHotKey.displayString, "⌃⌥⌘Space")
         XCTAssertTrue(settings.menuIndexPersistenceEnabled)
         XCTAssertEqual(settings.menuIndexExcludedBundleIDs, [])
         XCTAssertTrue(settings.isValid)
@@ -510,6 +556,12 @@ final class MenuSnapshotIndexTests: XCTestCase {
         ])
         XCTAssertEqual(result.map(\.path), [["A"], ["B"]])
         XCTAssertEqual(result.map(\.positions), [[0], [3]])
+    }
+
+    func testSubmenuWithEmptyTitleIsSkipped() {
+        let hidden = entry("", position: 0, children: [entry("Leaf", position: 0)])
+        let result = MenuBarScanner.indexEntries(from: [hidden, entry("B", position: 1)])
+        XCTAssertEqual(result.map(\.path), [["B"]])
     }
 
     func testEntryLimit() {
@@ -687,6 +739,53 @@ final class MenuSearchControllerTests: XCTestCase {
         XCTAssertEqual(c.index, .empty)
         XCTAssertEqual(store.deletes, 0)
         XCTAssertEqual(store.saves.count, 1)
+    }
+
+    func testRevokedIndexIsNeverSavedUntilReload() {
+        let c = makeController()
+        c.record(bundleID: "com.a", item: item(), entries: [entry(["File"])])
+        c.flushPendingSave()
+        let saved = store.saves[0]
+        c.accessibilityRevoked()
+        // A settings change that empties nothing, then one that would have triggered a save before.
+        settings.menuIndexExcludedBundleIDs = ["com.z"]
+        c.settingsChanged()
+        c.flushPendingSave()
+        c.record(bundleID: "com.b", item: item(), entries: [entry(["Edit"])])
+        c.flushPendingSave()
+        XCTAssertEqual(store.saves.count, 1)
+        XCTAssertEqual(store.deletes, 0)
+
+        store.loadResult = .success(saved)
+        c.loadPersisted()
+        XCTAssertEqual(c.index.owners.map(\.bundleID), ["com.a"])
+        c.record(bundleID: "com.b", item: item(), entries: [entry(["Edit"])])
+        c.flushPendingSave()
+        XCTAssertEqual(store.saves.count, 2)
+        XCTAssertEqual(store.saves.last?.owners.map(\.bundleID), ["com.a", "com.b"])
+    }
+
+    func testUnrelatedSettingsChangeDoesNotRewriteFile() {
+        let c = makeController()
+        c.record(bundleID: "com.a", item: item(), entries: [entry(["File"])])
+        c.flushPendingSave()
+        settings.menuIndexExcludedBundleIDs = ["com.other"]
+        settings.animationsEnabled.toggle()
+        c.settingsChanged()
+        c.flushPendingSave()
+        XCTAssertEqual(store.saves.count, 1)
+    }
+
+    func testTurningPersistenceOnSavesMemoryIndex() {
+        settings.menuIndexPersistenceEnabled = false
+        let c = makeController()
+        c.record(bundleID: "com.a", item: item(), entries: [entry(["File"])])
+        c.flushPendingSave()
+        XCTAssertTrue(store.saves.isEmpty)
+        settings.menuIndexPersistenceEnabled = true
+        c.settingsChanged()
+        c.flushPendingSave()
+        XCTAssertEqual(store.saves.last?.owners.map(\.bundleID), ["com.a"])
     }
 
     func testRefusalRefreshesOwnerEntries() {
@@ -879,6 +978,36 @@ final class MenuSearchControllerTests: XCTestCase {
         XCTAssertEqual(c.index, .empty)
         c.flushPendingSave()
         XCTAssertTrue(store.saves.isEmpty)
+    }
+
+    func testCancelledRefreshDoesNotRecordPendingSnapshot() async {
+        let slow = SlowSnapshotSource()
+        let c = MenuSearchController(store: store, source: slow, settings: { [unowned self] in self.settings },
+                                     now: { [unowned self] in self.t0 }, appName: { _ in nil }, saveDelay: .zero)
+        var a = MenuBarScanner.Candidate(id: UUID(), pid: 1, bundleID: "com.a", label: "A")
+        a.identity = item(0)
+        slow.list = [a]
+        let refresh = Task { await c.refreshFromCandidates() }
+        await slow.waitUntilSuspended()
+        refresh.cancel()
+        slow.resume([entry(["File"])])
+        await refresh.value
+        XCTAssertEqual(c.index, .empty)
+    }
+
+    func testDisablingSearchDuringRefreshDoesNotRecord() async {
+        let slow = SlowSnapshotSource()
+        let c = MenuSearchController(store: store, source: slow, settings: { [unowned self] in self.settings },
+                                     now: { [unowned self] in self.t0 }, appName: { _ in nil }, saveDelay: .zero)
+        var a = MenuBarScanner.Candidate(id: UUID(), pid: 1, bundleID: "com.a", label: "A")
+        a.identity = item(0)
+        slow.list = [a]
+        let refresh = Task { await c.refreshFromCandidates() }
+        await slow.waitUntilSuspended()
+        settings.menuSearchEnabled = false
+        slow.resume([entry(["File"])])
+        await refresh.value
+        XCTAssertEqual(c.index, .empty)
     }
 
     func testUnindexedIgnoresMovedIdentifiedItem() async {

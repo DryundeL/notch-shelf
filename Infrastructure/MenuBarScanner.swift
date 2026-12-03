@@ -138,7 +138,8 @@ actor MenuBarScanner {
                     }
                     let id = retainedID ?? UUID()
                     elements[id] = element
-                    let axIdentifier = (identifier as? String).map(Self.safe)
+                    // Clamped by UTF-8 bytes, the unit `MenuIndex.isValid` checks; `safe` alone counts scalars.
+                    let axIdentifier = (identifier as? String).map { MenuIndex.clampedIdentifier(Self.safe($0)) }
                     // position = индекс среди значков владельца, прошедших проверку; ownerItemCount уточняется после цикла.
                     candidates.append(Candidate(id: id, pid: process.pid, bundleID: process.bundleID,
                                                 label: "\(Self.safe(process.name)) — #\(index) (PID \(process.pid))",
@@ -246,8 +247,10 @@ extension MenuBarScanner {
                 guard path.count < MenuIndex.maxDepth else { return }
                 let nodePath = path + [node.title], nodePositions = positions + [node.position]
                 let nodeDuplicated = duplicated + [titleCounts[node.title, default: 0] > 1 || node.siblingsIncomplete]
+                // An empty title cannot be matched at execution: skip the leaf or the whole submenu.
+                guard !node.title.isEmpty else { continue }
                 if node.children.isEmpty {
-                    guard !node.separator, !node.truncated, !node.title.isEmpty else { continue }
+                    guard !node.separator, !node.truncated else { continue }
                     result.append(MenuIndexEntry(path: nodePath, positions: nodePositions, enabled: node.enabled,
                                                  checked: node.checked, duplicatedTitle: nodeDuplicated))
                 } else {
