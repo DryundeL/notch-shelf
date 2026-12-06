@@ -593,6 +593,19 @@ final class MenuSnapshotIndexTests: XCTestCase {
         XCTAssertFalse(MenuBarScanner.isTrustworthyLevel(roles: [kAXMenuItemRole, nil, kAXMenuItemRole]))
     }
 
+    func testLevelLimitKeepsLeavesPastDepthAndBudget() {
+        let max = MenuIndex.maxDepth
+        // Third-level leaves used to be cut because intermediate AXMenu elements counted as levels.
+        XCTAssertEqual(MenuBarScanner.levelLimit(depth: 3, remaining: 10, childCount: 1), .read)
+        XCTAssertEqual(MenuBarScanner.levelLimit(depth: max - 1, remaining: 10, childCount: 1), .read)
+        // At the limit a submenu is cut (its parent is never indexed), but a childless item stays a leaf.
+        XCTAssertEqual(MenuBarScanner.levelLimit(depth: max, remaining: 10, childCount: 1), .cut)
+        XCTAssertEqual(MenuBarScanner.levelLimit(depth: max, remaining: 10, childCount: 0), .leaf)
+        // Budget exhausted by the item itself: still a leaf when it has no children.
+        XCTAssertEqual(MenuBarScanner.levelLimit(depth: 1, remaining: 0, childCount: 0), .leaf)
+        XCTAssertEqual(MenuBarScanner.levelLimit(depth: 1, remaining: 0, childCount: 3), .cut)
+    }
+
     func testIsTruncatedDecision() {
         func t(_ e: AXError, _ n: Int, cut: Bool = false, produced: Bool = false) -> Bool {
             MenuBarScanner.isTruncated(childrenError: e, childCount: n, cut: cut, producedEntries: produced)

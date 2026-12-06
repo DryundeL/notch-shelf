@@ -315,13 +315,36 @@ extension MenuBarScanner {
         }
     }
 
-    private func readMenu(_ root: AXUIElement, depth: Int, remaining: inout Int, deadline: ContinuousClock.Instant, registerActions: Bool) -> Level {
-        guard depth < 6, remaining > 0, ContinuousClock.now < deadline, !Task.isCancelled else { return Level(cut: true) }
+    /// What to do with an element whose children were (or will be) read. `depth` counts menu-item levels
+    /// above the element's children (the root's items are level 1), so a submenu under an item at
+    /// `MenuIndex.maxDepth` is beyond the limit. An element without children is a leaf whatever the limits.
+    enum LevelLimit: Equatable, Sendable { case read, leaf, cut }
+
+    nonisolated static func levelLimit(depth: Int, remaining: Int, childCount: Int) -> LevelLimit {
+        if childCount == 0 { return .leaf }
+        return depth >= MenuIndex.maxDepth || remaining <= 0 ? .cut : .read
+    }
+
+    /// Guards against pathological `AXMenu`-in-`AXMenu` nesting, which does not add item levels.
+    private static let maxElementNesting = 16
+
+    /// `depth` = item levels above this element's children (see `levelLimit`); an intermediate `AXMenu`
+    /// keeps the depth, an item's submenu adds one. `nesting` counts every recursion.
+    private func readMenu(_ root: AXUIElement, depth: Int, nesting: Int = 0, remaining: inout Int,
+                          deadline: ContinuousClock.Instant, registerActions: Bool) -> Level {
+        guard nesting < Self.maxElementNesting, ContinuousClock.now < deadline, !Task.isCancelled else { return Level(cut: true) }
         var value: CFArray?
-        let requested = min(remaining, 128)
+        // Past the limits only probe for a child: an item without one is still a leaf and is indexed.
+        let canDescend = Self.levelLimit(depth: depth, remaining: remaining, childCount: 1) == .read
+        let requested = canDescend ? min(remaining, 128) : 1
         let childrenError = AXUIElementCopyAttributeValues(root, kAXChildrenAttribute as CFString, 0, requested, &value)
         guard childrenError == .success, let children = value as? [AnyObject] else {
             return Level(childrenError: childrenError == .success ? .failure : childrenError)
+        }
+        switch Self.levelLimit(depth: depth, remaining: remaining, childCount: children.count) {
+        case .leaf: return Level(childCount: 0)
+        case .cut: return Level(cut: true, childCount: children.count)
+        case .read: break
         }
         var level = Level(childCount: children.count)
         // Index mode: roles are read once, here. An unreadable role (or a tripped deadline) could shift
@@ -355,7 +378,7 @@ extension MenuBarScanner {
                 role = prepassRole
             }
             if role == kAXMenuRole {
-                let sub = readMenu(child, depth: depth + 1, remaining: &remaining, deadline: deadline, registerActions: registerActions)
+                let sub = readMenu(child, depth: depth, nesting: nesting + 1, remaining: &remaining, deadline: deadline, registerActions: registerActions)
                 level.entries += sub.entries
                 level.cut = level.cut || sub.cut
                 continue
@@ -373,7 +396,7 @@ extension MenuBarScanner {
             let enabled = enabledValue as? Bool ?? false
             var mark: CFTypeRef?
             _ = AXUIElementCopyAttributeValue(child, "AXMenuItemMarkChar" as CFString, &mark)
-            let nestedLevel = readMenu(child, depth: depth + 1, remaining: &remaining, deadline: deadline, registerActions: registerActions)
+            let nestedLevel = readMenu(child, depth: depth + 1, nesting: nesting + 1, remaining: &remaining, deadline: deadline, registerActions: registerActions)
             let nested = nestedLevel.entries
             let truncated = !registerActions && Self.isTruncated(childrenError: nestedLevel.childrenError, childCount: nestedLevel.childCount,
                                                                  cut: nestedLevel.cut, producedEntries: !nested.isEmpty)
