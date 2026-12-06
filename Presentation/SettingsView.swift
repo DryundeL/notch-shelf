@@ -57,6 +57,14 @@ final class SettingsModel: ObservableObject {
     var onHiddenItems: (([MenuBarScanner.Candidate]) -> Void)?
     var onInventoryChanged: (() -> Void)?
     var onSectionModeChanged: (() -> Void)?
+    /// Fired after menu search enable/hot key/persistence/exclusions were saved.
+    var onMenuSearchSettingsChanged: (() -> Void)?
+    var onClearMenuIndex: (() -> Void)?
+    /// true while the hot key recorder captures a shortcut (the global hot key must not fire then).
+    var onHotKeyRecordingChanged: ((Bool) -> Void)?
+    /// Hot key conflict or index storage problems; set by the search coordinator.
+    @Published var menuSearchStatus: String?
+    @Published var menuIndexStorageError: String?
     private let store: any SettingsStore
 
     init(store: any SettingsStore, displays displayProvider: (any DisplayProvider)? = nil, loginItem: any LoginItemService = SystemLoginItemService(), recovery: (any VisibilityRecoveryStore)? = nil,
@@ -289,6 +297,14 @@ final class SettingsModel: ObservableObject {
         }
     }
 
+    /// Where a menu bar owner is hidden right now. A selected owner without a live shelf item (e.g.
+    /// relaunched, not rescanned yet) is reported as `.shelf`: `revealTemporarily` then refuses it.
+    func hiddenPlace(_ bundleID: String) -> HiddenPlace {
+        if hiddenCandidates.contains(where: { $0.bundleID == bundleID }) { return .shelf }
+        guard appliedSelection.contains(bundleID) else { return .visible }
+        return settings.menuBarSectionBundleIDs.contains(bundleID) ? .section : .shelf
+    }
+
     /// Hides the temporarily shown owner again. Safe to call after a reset: then it does nothing.
     func endTemporaryReveal() {
         guard revealedBundleID != nil else { return }
@@ -370,6 +386,7 @@ final class SettingsModel: ObservableObject {
 
     func update(_ change: (inout ShelfSettings) -> Void) {
         let previousSectionMode = settings.menuBarSectionEnabled
+        let previous = settings
         var next = settings
         change(&next)
         do {
@@ -377,6 +394,9 @@ final class SettingsModel: ObservableObject {
             settings = next
             errorMessage = nil
             if next.menuBarSectionEnabled != previousSectionMode { onSectionModeChanged?() }
+            if next.menuSearchEnabled != previous.menuSearchEnabled || next.menuSearchHotKey != previous.menuSearchHotKey ||
+                next.menuIndexPersistenceEnabled != previous.menuIndexPersistenceEnabled ||
+                next.menuIndexExcludedBundleIDs != previous.menuIndexExcludedBundleIDs { onMenuSearchSettingsChanged?() }
         } catch SettingsStoreError.unsupportedVersion {
             errorMessage = L("Настройки созданы другой версией приложения. Изменения не сохранены, исходные данные оставлены без изменений.")
         } catch {
@@ -394,6 +414,69 @@ struct SettingsView: View {
     let quit: () -> Void
     var applySelection: (() -> Void)? = nil
     var refreshInventory: (() -> Void)? = nil
+
+    @State private var recordingHotKey = false
+    @State private var hotKeyMonitor: Any?
+    @State private var recordingWindow: NSWindow?
+
+    private var menuSearchSection: some View {
+        Section(L("Поиск по меню")) {
+            Toggle(L("Поиск по меню"), isOn: Binding(
+                get: { model.settings.menuSearchEnabled },
+                set: { value in model.update { $0.menuSearchEnabled = value } }))
+            LabeledContent(L("Сочетание клавиш"), value: model.settings.menuSearchHotKey.displayString)
+            Button(recordingHotKey ? L("Нажмите сочетание… (Esc — отмена)") : L("Записать сочетание")) {
+                recordingHotKey ? stopRecording() : startRecording()
+            }
+            Toggle(L("Сохранять индекс между запусками"), isOn: Binding(
+                get: { model.settings.menuIndexPersistenceEnabled },
+                set: { value in model.update { $0.menuIndexPersistenceEnabled = value } }))
+            Button(L("Очистить индекс")) { model.onClearMenuIndex?() }
+            let excludable = Set(model.menuBarItems.map(\.bundleID)).union(model.settings.menuIndexExcludedBundleIDs).sorted()
+            if excludable.isEmpty {
+                Text(L("Список приложений появится после сканирования значков.")).font(.caption)
+            } else {
+                Text(L("Исключить из индекса:")).font(.caption)
+            }
+            ForEach(excludable, id: \.self) { bundleID in
+                Toggle(bundleID, isOn: Binding(
+                    get: { model.settings.menuIndexExcludedBundleIDs.contains(bundleID) },
+                    set: { excluded in model.update {
+                        $0.menuIndexExcludedBundleIDs.removeAll { $0 == bundleID }
+                        if excluded { $0.menuIndexExcludedBundleIDs.append(bundleID) }
+                    } }))
+            }
+            if let status = model.menuSearchStatus { Text(status).font(.caption).foregroundStyle(.red) }
+            if let storage = model.menuIndexStorageError { Text(storage).font(.caption).foregroundStyle(.red) }
+        }
+    }
+
+    private func startRecording() {
+        stopRecording()
+        recordingHotKey = true
+        model.onHotKeyRecordingChanged?(true)
+        let window = NSApp.keyWindow
+        recordingWindow = window
+        hotKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard let window, event.window === window else { return event }
+            if event.keyCode == 53 { stopRecording(); return nil }
+            let modifiers = HotKeyFormatter.carbonModifiers(from: event.modifierFlags)
+            guard modifiers != 0 else { return nil }
+            let candidate = HotKey(keyCode: UInt32(event.keyCode), carbonModifiers: modifiers)
+            if candidate.isValid { model.update { $0.menuSearchHotKey = candidate } }
+            stopRecording()
+            return nil
+        }
+    }
+
+    private func stopRecording() {
+        if let hotKeyMonitor { NSEvent.removeMonitor(hotKeyMonitor) }
+        hotKeyMonitor = nil
+        recordingWindow = nil
+        let wasRecording = recordingHotKey
+        recordingHotKey = false
+        if wasRecording { model.onHotKeyRecordingChanged?(false) }
+    }
 
     var body: some View {
         Form {
@@ -501,6 +584,7 @@ struct SettingsView: View {
                 Button(L("Вернуть все значки")) { model.revealAll() }
                 Text(model.visibilityMessage).font(.caption)
             }
+            menuSearchSection
             Section(L("Диагностика")) {
                 Button(L("Сканировать значки…"), action: scan)
                 Button(L("Показать отчёт"), action: showReport)
@@ -510,6 +594,13 @@ struct SettingsView: View {
             }
         }
         .onAppear { model.refreshLoginItem() }
+        .onDisappear { stopRecording() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { note in
+            if recordingHotKey, note.object as? NSWindow === recordingWindow { stopRecording() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
+            if recordingHotKey, note.object as? NSWindow === recordingWindow { stopRecording() }
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             model.refreshLoginItem()
             if model.inventoryState == .permissionRequired && AXIsProcessTrusted() { refreshInventory?() }
@@ -523,5 +614,16 @@ struct SettingsView: View {
             } message: {
                 Text(model.errorMessage ?? "")
             }
+    }
+}
+
+enum HotKeyFormatter {
+    static func carbonModifiers(from flags: NSEvent.ModifierFlags) -> UInt32 {
+        var result: UInt32 = 0
+        if flags.contains(.command) { result |= 0x0100 }
+        if flags.contains(.shift) { result |= 0x0200 }
+        if flags.contains(.option) { result |= 0x0800 }
+        if flags.contains(.control) { result |= 0x1000 }
+        return result
     }
 }
