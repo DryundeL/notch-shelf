@@ -318,6 +318,23 @@ final class MenuSearchRankingTests: XCTestCase {
         XCTAssertGreaterThan(result[0].score, result[1].score)
     }
 
+    func testContiguousWordBeatsScatteredWordStarts() {
+        let idx = index([entry(["Show All Versions Enabled"]), entry(["Autosave"]), entry(["Save As…"]), entry(["Save"])])
+        let result = rank("save", idx)
+        XCTAssertEqual(result.map(\.entry.path), [["Save"], ["Save As…"], ["Autosave"], ["Show All Versions Enabled"]])
+    }
+
+    func testAcronymStillFindsScatteredWordStarts() {
+        let idx = index([entry(["Show All Versions Enabled"]), entry(["Other"])])
+        XCTAssertEqual(rank("save", idx).map(\.entry.path), [["Show All Versions Enabled"]])
+    }
+
+    func testWordPrefixInsideTitleBeatsSubstring() {
+        let idx = index([entry(["Preferences"]), entry(["Open Preferences…"]), entry(["Xpref"])])
+        let result = rank("pref", idx)
+        XCTAssertEqual(result.last?.entry.path, ["Xpref"])
+    }
+
     func testRecentExecutionBoosts() {
         let a = entry(["Tools", "Run"]), b = entry(["Tools", "Rum"])
         let key = MenuIndexOwner.executionKey(b.path)

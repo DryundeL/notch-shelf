@@ -18,7 +18,8 @@ enum MenuSearchRanking {
     static func rank(_ query: String, in index: MenuIndex, appNames: [String: String], now: Date) -> [MenuSearchResult] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
-        let needle = Array(fold(String(trimmed.prefix(maxQueryLength))).unicodeScalars)
+        let foldedQuery = fold(String(trimmed.prefix(maxQueryLength)))
+        let needle = Array(foldedQuery.unicodeScalars)
         guard !needle.isEmpty else { return [] }
 
         var results: [MenuSearchResult] = []
@@ -29,9 +30,7 @@ enum MenuSearchRanking {
                 let haystack = Array(([appName] + folded).joined(separator: " ").unicodeScalars)
                 guard var score = match(needle, in: haystack) else { continue }
 
-                if let leaf = folded.last, match(needle, in: Array(leaf.unicodeScalars)) != nil {
-                    score += 60
-                }
+                if let leaf = folded.last { score += leafBonus(foldedQuery, needle: needle, leaf: leaf) }
                 let key = MenuIndexOwner.executionKey(entry.path)
                 if let last = owner.lastExecutedAt[key], now.timeIntervalSince(last) <= recentWindow, last <= now {
                     score += 40
@@ -48,6 +47,16 @@ enum MenuSearchRanking {
             return l.offset < r.offset
         }
         return ordered.prefix(maxResults).map(\.element)
+    }
+
+    /// How well the query names the leaf itself. Contiguous text beats a scattered subsequence, which
+    /// otherwise collects a word-start bonus per letter ("save" must rank "Save" above "Show All Versions…").
+    /// Tiers: exact title > a word of the title starts with the query > substring > subsequence.
+    static func leafBonus(_ query: String, needle: [Unicode.Scalar], leaf: String) -> Int {
+        if leaf == query { return 200 }
+        if leaf.hasPrefix(query) || leaf.contains(" " + query) { return 140 }
+        if leaf.contains(query) { return 100 }
+        return match(needle, in: Array(leaf.unicodeScalars)) != nil ? 60 : 0
     }
 
     private static func fold(_ s: String) -> String {
