@@ -1386,3 +1386,47 @@ final class TemporaryRevealTests: XCTestCase {
         model.stop()
     }
 }
+
+@MainActor
+final class SectionToggleFlickerTests: XCTestCase {
+    private final class Store: SettingsStore {
+        var value = ShelfSettings.defaults
+        init() { value.menuBarSectionEnabled = true; value.hiddenBundleIDs = ["org.example.Shelf"]; value.menuBarSectionBundleIDs = ["org.example.Row"] }
+        func load() -> ShelfSettings { value }
+        func save(_ settings: ShelfSettings) throws { value = settings }
+    }
+    private final class Service: NativeVisibilityService {
+        var allowed: [String] = []
+        var restoreCount = 0
+        var completion: (@Sendable (String?) -> Void)?
+        func hide(withAllowedBundleIDs bundleIDs: [String], completion: @escaping @Sendable (String?) -> Void) {
+            allowed = bundleIDs
+            self.completion = completion
+        }
+        func restore() { restoreCount += 1 }
+    }
+
+    /// Expanding or collapsing the row must swap the restriction in place: dropping it first
+    /// shows the shelf's icons in the menu bar for a moment (the reported flicker).
+    func testTogglingRowSectionNeverDropsTheRestriction() async {
+        let service = Service()
+        let processes = [MenuBarScanner.Process(pid: 1, bundleID: "org.example.Shelf", name: "Shelf"),
+                         .init(pid: 2, bundleID: "org.example.Row", name: "Row")]
+        let model = SettingsModel(store: Store(), iconAvailability: { _ in true }, accessibilityTrusted: { true },
+            nativeVisibility: service, installedApplication: { true }, runningProcesses: { processes })
+        model.setMenuBarItems(processes.map { .init(id: UUID(), pid: $0.pid, bundleID: $0.bundleID, label: $0.name) })
+        for collapsed in [true, false, true] {
+            let done = expectation(description: "Applied \(collapsed)")
+            model.onHiddenItems = { if !$0.isEmpty { done.fulfill() } }
+            model.applyHiddenApplications(saveSelection: false, sectionCollapsed: collapsed)
+            XCTAssertEqual(model.menuBarSectionCollapsed, false, "State is confirmed only by the system")
+            XCTAssertFalse(service.allowed.contains("org.example.Shelf"), "Shelf icons stay hidden during every swap")
+            XCTAssertEqual(service.allowed.contains("org.example.Row"), !collapsed)
+            service.completion?(nil)
+            await fulfillment(of: [done], timeout: 2)
+            XCTAssertEqual(model.menuBarSectionCollapsed, collapsed)
+        }
+        XCTAssertEqual(service.restoreCount, 1, "Only the initial inventory reset may drop the restriction")
+        model.stop()
+    }
+}
