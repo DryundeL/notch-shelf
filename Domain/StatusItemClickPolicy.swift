@@ -50,6 +50,14 @@ enum StatusItemClickPolicy {
         Set(now.filter { $0.pid == pid && $0.layer != normalLayer && !before.contains($0.id) }.map(\.id))
     }
 
+    /// Whatever a click opened (menu, popover, panel) is over: an opened window appeared and is gone,
+    /// none appeared within 1.5 s, or the 600 s safety cap passed.
+    static func isInteractionOver(everOpened: Bool, openNow: Bool, elapsed: Duration) -> Bool {
+        if elapsed > .seconds(600) { return true }
+        if openNow { return false }
+        return everOpened || elapsed > .milliseconds(1500)
+    }
+
     /// Converts an AppKit rectangle (bottom-left origin) into global top-left coordinates.
     static func topLeftRect(_ rect: CGRect, primaryScreenMaxY: CGFloat) -> CGRect {
         CGRect(x: rect.minX, y: primaryScreenMaxY - rect.maxY, width: rect.width, height: rect.height)

@@ -23,6 +23,7 @@
 - Диагностический лог: category, state transitions, error code, хэш/редактированный id вместо sensitive window titles.
 - Не включать telemetry, analytics и crash upload по умолчанию.
 - `UserDefaults` не хранит секреты; если в будущем появятся токены — Keychain.
+- Исключение для поиска по меню: названия пунктов меню приложений сохраняются в ограниченном локальном индексе (`menu-index.json`, 0600, ≤64 владельцев, отключается и очищается пользователем, поддерживает исключения), см. [ADR-0006](adr/0006-menu-search-index.md). Названия пунктов не попадают в лог.
 
 ## Integrity & release
 - Подписывать Developer ID, включить Hardened Runtime, notarize.

@@ -53,7 +53,9 @@ enum NotchShelfGeometry {
         let neckHeight: CGFloat
     }
 
-    static func layout(screen: CGRect, cutout: CGRect?, itemCount: Int, menuBarHeight: CGFloat = 24) -> Layout? {
+    /// `bodySize` replaces the icon-grid body (search mode); it is clamped to the screen.
+    static func layout(screen: CGRect, cutout: CGRect?, itemCount: Int, menuBarHeight: CGFloat = 24,
+                       bodySize: CGSize? = nil) -> Layout? {
         guard [screen.minX, screen.minY, screen.width, screen.height].allSatisfy(\.isFinite),
               screen.width >= 240, screen.height >= 160, menuBarHeight.isFinite,
               menuBarHeight >= 0, menuBarHeight <= screen.height - 100, (0...4096).contains(itemCount) else { return nil }
@@ -69,9 +71,16 @@ enum NotchShelfGeometry {
         let maximumColumns = min(6, max(1, Int((screen.width - 56) / 44)))
         let totalRows = (count + maximumColumns - 1) / maximumColumns
         let columns = (count + totalRows - 1) / totalRows
-        let bodyWidth = CGFloat(columns * 44) + 32
         let neckHeight = max(anchor.height, menuBarHeight)
-        let bodyHeight = min(CGFloat(min(3, totalRows) * 44) + 20, screen.height - neckHeight - 24)
+        let bodyWidth: CGFloat
+        let bodyHeight: CGFloat
+        if let bodySize, bodySize.width.isFinite, bodySize.height.isFinite, bodySize.width > 0, bodySize.height > 0 {
+            bodyWidth = min(bodySize.width, screen.width - 24)
+            bodyHeight = min(bodySize.height, screen.height - neckHeight - 24)
+        } else {
+            bodyWidth = CGFloat(columns * 44) + 32
+            bodyHeight = min(CGFloat(min(3, totalRows) * 44) + 20, screen.height - neckHeight - 24)
+        }
         let width = max(anchor.width, bodyWidth)
         let height = neckHeight + 12 + bodyHeight
         let x = min(max(anchor.midX - width / 2, screen.minX), screen.maxX - width)
