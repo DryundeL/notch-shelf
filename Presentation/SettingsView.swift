@@ -133,7 +133,9 @@ final class SettingsModel: ObservableObject {
         pendingHiddenBundleIDs.subtract(unsupported)
     }
 
-    func restoreVisibility(resetSection: Bool = true) {
+    /// Resets the model's visibility state. `keepingRestriction` leaves the system restriction in force
+    /// for a caller that replaces it right away: dropping it first flashes hidden icons into the menu bar.
+    func restoreVisibility(resetSection: Bool = true, keepingRestriction: Bool = false) {
         if resetSection { requestedSectionCollapsed = false }
         visibilityGeneration = UUID()
         inventoryObservation?.invalidate()
@@ -144,12 +146,14 @@ final class SettingsModel: ObservableObject {
         reconcileAgain = false
         reconcileForced = false
         revealedBundleID = nil
-        nativeVisibility.restore()
-        recovery?.clear()
         hiddenCandidates = []
         menuBarSectionCollapsed = false
-        onHiddenItems?([])
         visibilityBusy = false
+        // The shelf keeps its buttons until the replacement is confirmed or fails (full restore).
+        guard !keepingRestriction else { return }
+        nativeVisibility.restore()
+        recovery?.clear()
+        onHiddenItems?([])
         visibilityMessage = L("Ограничение снято. Значки возвращены в системную строку.")
     }
 
@@ -214,21 +218,32 @@ final class SettingsModel: ObservableObject {
         }.map(\.bundleID))
         let sectionOwners = collapseSection ? NativeVisibilityPolicy.sectionBundleIDs(discovered: liveOwners.intersection(settings.menuBarSectionBundleIDs), shelf: Set(desired), own: own) : []
         let allSelected = selected.union(sectionOwners)
-        restoreVisibility(resetSection: false)
-        requestedSectionCollapsed = collapseSection
+        // Every early exit below reveals everything, as before; only a valid replacement keeps the restriction.
+        func revealEverything() {
+            restoreVisibility(resetSection: false)
+            requestedSectionCollapsed = collapseSection
+        }
         guard !allSelected.isEmpty else {
+            revealEverything()
             if saveSelection || desired != Set(settings.hiddenBundleIDs) { update { $0.hiddenBundleIDs = desired.sorted() } }
             return
         }
         guard !own.isEmpty,
               let allowed = NativeVisibilityPolicy.allowedBundleIDs(
                 running: apps.map(\.bundleID).filter { !$0.isEmpty }, selected: allSelected, own: own) else {
+            revealEverything()
             visibilityMessage = L("Некорректный выбор приложений. Обновите список."); return
         }
         var next = settings
         next.hiddenBundleIDs = desired.sorted()
         next.menuBarSectionBundleIDs.removeAll { desired.contains($0) }
-        guard next.isValid else { visibilityMessage = L("Список приложений некорректен или превышает лимит 128."); return }
+        guard next.isValid else {
+            revealEverything()
+            visibilityMessage = L("Список приложений некорректен или превышает лимит 128."); return
+        }
+        // Swap in place (NSHNativeVisibility activates the new restriction before dropping the old one).
+        restoreVisibility(resetSection: false, keepingRestriction: true)
+        requestedSectionCollapsed = collapseSection
         visibilityGeneration = UUID()
         let generation = visibilityGeneration
         visibilityBusy = true
