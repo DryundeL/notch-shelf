@@ -51,7 +51,7 @@
 		"86251D8B28DEA085E7F8F519" = {
 			"isa" = "XCBuildConfiguration";
 			"buildSettings" = {
-				"ENABLE_HARDENED_RUNTIME" = "YES";
+				"ENABLE_HARDENED_RUNTIME" = "NO";
 				"GENERATE_INFOPLIST_FILE" = "YES";
 				"MARKETING_VERSION" = "0.1.0";
 				"LD_RUNPATH_SEARCH_PATHS" = (
@@ -185,7 +185,7 @@
 		"B7BA3C8F203EF3AFE528FB3B" = {
 			"isa" = "XCBuildConfiguration";
 			"buildSettings" = {
-				"ENABLE_HARDENED_RUNTIME" = "YES";
+				"ENABLE_HARDENED_RUNTIME" = "NO";
 				"GENERATE_INFOPLIST_FILE" = "YES";
 				"MARKETING_VERSION" = "0.1.0";
 				"LD_RUNPATH_SEARCH_PATHS" = (
@@ -547,7 +547,7 @@
 		"B39C5BAA9F16A082907F916A" = {
 			"isa" = "XCBuildConfiguration";
 			"buildSettings" = {
-				"ENABLE_HARDENED_RUNTIME" = "YES";
+				"ENABLE_HARDENED_RUNTIME" = "NO";
 				"GENERATE_INFOPLIST_FILE" = "YES";
 				"MARKETING_VERSION" = "0.1.0";
 				"LD_RUNPATH_SEARCH_PATHS" = (
