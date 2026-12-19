@@ -70,7 +70,7 @@ final class SettingsModel: ObservableObject {
     init(store: any SettingsStore, displays displayProvider: (any DisplayProvider)? = nil, loginItem: any LoginItemService = SystemLoginItemService(), recovery: (any VisibilityRecoveryStore)? = nil,
          iconAvailability: ((MenuBarScanner.Candidate) -> Bool)? = nil,
          accessibilityTrusted: @escaping () -> Bool = { AXIsProcessTrusted() },
-         nativeVisibility: any NativeVisibilityService = NSHNativeVisibility(),
+         nativeVisibility: any NativeVisibilityService = SystemNativeVisibility(),
          installedApplication: @escaping () -> Bool = { Bundle.main.bundleURL.path.hasPrefix("/Applications/") },
          runningProcesses: @escaping () -> [MenuBarScanner.Process] = {
              NSWorkspace.shared.runningApplications.map { .init(pid: $0.processIdentifier, bundleID: $0.bundleIdentifier ?? "", name: $0.localizedName ?? "") }

@@ -50,11 +50,7 @@ static void NSHInvalidate(id assertion) {
     // A superseded, still unconfirmed request must not linger.
     NSHInvalidate(_pending);
     _pending = nil;
-    NSOperatingSystemVersion os = NSProcessInfo.processInfo.operatingSystemVersion;
-    if (os.majorVersion != 27 || os.minorVersion != 0 || os.patchVersion != 1) {
-        [self restore];
-        completion(NSHLocalizedString(@"Эксперимент разрешён только на проверяемой macOS 27.0.1.")); return;
-    }
+    // The macOS version gate lives in SystemNativeVisibility (NativeVisibilityPolicy.supportsHiding).
     static void *framework;
     if (!framework) framework = dlopen("/System/Library/PrivateFrameworks/MenuBarClientCore.framework/MenuBarClientCore", RTLD_NOW | RTLD_LOCAL);
     Class configClass = NSClassFromString(@"MBAssessmentModeConfiguration");

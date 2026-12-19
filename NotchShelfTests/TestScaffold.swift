@@ -308,6 +308,17 @@ final class LoginItemTests: XCTestCase {
 
 
 final class NativeVisibilityPolicyTests: XCTestCase {
+    func testHidingIsAllowedOnEveryMacOS27Release() {
+        func v(_ major: Int, _ minor: Int, _ patch: Int) -> OperatingSystemVersion {
+            OperatingSystemVersion(majorVersion: major, minorVersion: minor, patchVersion: patch)
+        }
+        XCTAssertTrue(NativeVisibilityPolicy.supportsHiding(on: v(27, 0, 1)))
+        XCTAssertTrue(NativeVisibilityPolicy.supportsHiding(on: v(27, 3, 0)), "27.3 broke moving icons into the shelf")
+        XCTAssertTrue(NativeVisibilityPolicy.supportsHiding(on: v(27, 9, 4)))
+        XCTAssertFalse(NativeVisibilityPolicy.supportsHiding(on: v(26, 4, 0)))
+        XCTAssertFalse(NativeVisibilityPolicy.supportsHiding(on: v(28, 0, 0)))
+    }
+
     func testOnlySelectedAppIsExcludedAndManagerIsRetained() {
         XCTAssertEqual(NativeVisibilityPolicy.allowedBundleIDs(running: ["third.party", "another.app", "com.apple.controlcenter"], selected: "third.party", own: "local.notchshelf.app"),
                        ["another.app", "com.apple.controlcenter", "local.notchshelf.app"])
