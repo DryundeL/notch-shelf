@@ -476,7 +476,26 @@ final class MenuSearchSettingsTests: XCTestCase {
         XCTAssertEqual(settings.menuSearchHotKey.displayString, "⌃⌥⌘Space")
         XCTAssertTrue(settings.menuIndexPersistenceEnabled)
         XCTAssertEqual(settings.menuIndexExcludedBundleIDs, [])
+        XCTAssertEqual(settings.bubbleTransparencyPercent, 0, "old settings keep the system glass")
         XCTAssertTrue(settings.isValid)
+    }
+
+    func testBubbleTransparencyRoundTripsAndIsBounded() throws {
+        var settings = ShelfSettings.defaults
+        settings.bubbleTransparencyPercent = 40
+        XCTAssertEqual(try JSONDecoder().decode(ShelfSettings.self, from: JSONEncoder().encode(settings)), settings)
+        for invalid in [-1, 81, Int.max] {
+            settings.bubbleTransparencyPercent = invalid
+            XCTAssertFalse(settings.isValid, "\(invalid)")
+        }
+    }
+
+    func testGlassOpacityFollowsTransparency() {
+        XCTAssertEqual(ShelfAnimationPolicy.glassOpacity(transparencyPercent: 0), 1)
+        XCTAssertEqual(ShelfAnimationPolicy.glassOpacity(transparencyPercent: 40), 0.6, accuracy: 0.0001)
+        XCTAssertEqual(ShelfAnimationPolicy.glassOpacity(transparencyPercent: 80), 0.2, accuracy: 0.0001)
+        XCTAssertEqual(ShelfAnimationPolicy.glassOpacity(transparencyPercent: 500), 0.2, accuracy: 0.0001, "clamped")
+        XCTAssertEqual(ShelfAnimationPolicy.glassOpacity(transparencyPercent: -5), 1, "clamped")
     }
 
     func testSearchSettingsRoundTrip() throws {
@@ -555,6 +574,25 @@ final class MenuSnapshotIndexTests: XCTestCase {
         let result = MenuBarScanner.indexEntries(from: [connect, work])
         XCTAssertEqual(result.map(\.path), [["Connect"], ["Work", "Quit"]])
         XCTAssertEqual(result.map(\.duplicatedTitle), [[true], [false, false]])
+    }
+
+    /// A menu that exists only while open is shown in the shelf; each enabled leaf gets a token that maps
+    /// to its exact path, re-found in the reopened menu at execution.
+    func testOpenedMenuTokensMapEnabledLeavesToTheirPaths() {
+        let menu = [entry("Connect", position: 0), entry("", position: 1, separator: true),
+                    entry("Off", position: 2, enabled: false),
+                    entry("Work", position: 3, children: [entry("Quit", position: 0), entry("Quit", position: 1)])]
+        let (entries, actions) = MenuBarScanner.attachOpenedMenuActions(menu)
+        XCTAssertEqual(entries.map(\.title), ["Connect", "", "Off", "Work"])
+        XCTAssertNil(entries[1].actionID, "separator")
+        XCTAssertNil(entries[2].actionID, "disabled leaf")
+        XCTAssertNil(entries[3].actionID, "submenu parent")
+        let connect = try! XCTUnwrap(entries[0].actionID)
+        XCTAssertEqual(actions[connect]?.path, ["Connect"])
+        let second = try! XCTUnwrap(entries[3].children[1].actionID)
+        XCTAssertEqual(actions[second], MenuIndexEntry(path: ["Work", "Quit"], positions: [3, 1], enabled: true, checked: false,
+                                                       duplicatedTitle: [false, true]))
+        XCTAssertEqual(actions.count, 3)
     }
 
     func testDisabledLeafIsKeptWithEnabledFlag() {

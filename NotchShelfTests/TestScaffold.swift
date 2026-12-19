@@ -631,7 +631,8 @@ final class BubbleMenuBarBoundaryTests: XCTestCase {
 
 @MainActor
 final class ResourceStatusIconTests: XCTestCase {
-    private func fixture(includeStatusIcon: Bool, owner: String = "ru.keepcoder.Telegram", resourcePath: String = "StatusIcon.png") throws -> URL {
+    private func fixture(includeStatusIcon: Bool, owner: String = "ru.keepcoder.Telegram", resourcePath: String = "StatusIcon.png",
+                         color: NSColor = .black, edge: NSColor? = nil) throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("app")
         let resources = url.appendingPathComponent("Contents/Resources")
         try FileManager.default.createDirectory(at: resources, withIntermediateDirectories: true)
@@ -640,7 +641,8 @@ final class ResourceStatusIconTests: XCTestCase {
         let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 16, pixelsHigh: 16,
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
         if let bytes = bitmap.bitmapData { memset(bytes, 0, bitmap.bytesPerRow * bitmap.pixelsHigh) }
-        bitmap.setColor(.black, atX: 8, y: 8)
+        bitmap.setColor(color, atX: 8, y: 8)
+        bitmap.setColor(edge ?? color.withAlphaComponent(0.5), atX: 9, y: 8)
         let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
         try png.write(to: resources.appendingPathComponent("AppIcon.png"))
         if includeStatusIcon {
@@ -657,6 +659,24 @@ final class ResourceStatusIconTests: XCTestCase {
         let image = try XCTUnwrap(MenuBarResourceIconProvider().image(bundleID: "ru.keepcoder.Telegram", bundleURL: url))
         XCTAssertEqual(image.size, NSSize(width: 16, height: 16))
         XCTAssertTrue(image.isTemplate)
+    }
+
+    /// Vorssaint ships a near-black glyph with a slight blue tint: drawn as is, it vanishes on dark glass.
+    func testNearBlackTintedStatusResourceIsTemplate() throws {
+        let tinted = NSColor(deviceRed: 0.0, green: 0.04, blue: 0.1, alpha: 1)
+        // Its antialiased rim is lighter but nearly transparent.
+        let rim = NSColor(deviceRed: 0.3, green: 0.36, blue: 0.48, alpha: 0.2)
+        let url = try fixture(includeStatusIcon: true, color: tinted, edge: rim)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let image = try XCTUnwrap(MenuBarResourceIconProvider().image(bundleID: "ru.keepcoder.Telegram", bundleURL: url))
+        XCTAssertTrue(image.isTemplate)
+    }
+
+    func testColouredStatusResourceKeepsItsColours() throws {
+        let url = try fixture(includeStatusIcon: true, color: NSColor(deviceRed: 0.9, green: 0.2, blue: 0.1, alpha: 1))
+        defer { try? FileManager.default.removeItem(at: url) }
+        let image = try XCTUnwrap(MenuBarResourceIconProvider().image(bundleID: "ru.keepcoder.Telegram", bundleURL: url))
+        XCTAssertFalse(image.isTemplate)
     }
 
     func testMissingStatusResourceDoesNotFallBackToDockIcon() throws {
@@ -778,12 +798,20 @@ final class ShelfContourHoverTests: XCTestCase {
         let view = ShelfBubbleView(frame: CGRect(x: 0, y: 0, width: 124, height: 120))
         view.bubbleRect = CGRect(x: 24, y: 24, width: 76, height: 64)
         if #available(macOS 26.0, *) {
-            let glass = try XCTUnwrap(view.glassView as? NSGlassEffectView)
-            XCTAssertTrue(glass.contentView === view.content, "content must be embedded in the glass")
+            // Glass fills the bubble with the content above it as a sibling: only the glass becomes transparent.
+            XCTAssertTrue(view.usesWindowGlass)
+            let glass = try XCTUnwrap(view.liquidGlass as? NSGlassEffectView)
+            XCTAssertTrue(glass.superview === view && view.content.superview === view)
+            XCTAssertGreaterThan(try XCTUnwrap(view.subviews.firstIndex(of: view.content)), try XCTUnwrap(view.subviews.firstIndex(of: glass)))
+            XCTAssertEqual(glass.frame, view.bubbleRect)
             XCTAssertEqual(glass.cornerRadius, ShelfBubbleView.cornerRadius)
             XCTAssertEqual(glass.style, .regular)
+            view.glassOpacity = 0.6
+            XCTAssertEqual(glass.alphaValue, 0.6, accuracy: 0.0001)
+            XCTAssertEqual(view.content.alphaValue, 1)
         } else {
-            XCTAssertTrue(view.glassView is NSVisualEffectView)
+            XCTAssertFalse(view.usesWindowGlass)
+            XCTAssertNil(view.liquidGlass)
         }
     }
 
@@ -1252,6 +1280,37 @@ final class StatusItemClickPolicyTests: XCTestCase {
         let huge = CGRect(x: 0, y: 0, width: 5000, height: 24)
         XCTAssertNil(StatusItemClickPolicy.statusWindow(for: huge, pid: 42, windows: [Window(id: 1, pid: 42, layer: 25, bounds: huge)]))
         XCTAssertNil(StatusItemClickPolicy.clickPoint(frame: CGRect(x: CGFloat.nan, y: 0, width: 10, height: 10), menuBars: [], blocked: []))
+    }
+
+    func testTargetUsesTheMatchingStatusWindow() {
+        let own = Window(id: 7, pid: 42, layer: 25, bounds: item)
+        XCTAssertEqual(StatusItemClickPolicy.target(for: item, pid: 42, windows: [own], ownerAtCenter: nil),
+                       .init(pid: 42, windowID: 7))
+    }
+
+    /// macOS 27.3 lists no status item windows of other apps: the AX owner under the item's centre attributes the click.
+    func testTargetFallsBackToTheAccessibilityOwnerWhenNoStatusWindowsAreListed() {
+        let unrelated = [Window(id: 3, pid: 42, layer: 0, bounds: .zero), Window(id: 8, pid: 43, layer: 25, bounds: item)]
+        XCTAssertEqual(StatusItemClickPolicy.target(for: item, pid: 42, windows: unrelated, ownerAtCenter: 42),
+                       .init(pid: 42, windowID: nil))
+        XCTAssertNil(StatusItemClickPolicy.target(for: item, pid: 42, windows: unrelated, ownerAtCenter: 43), "another app is there")
+        XCTAssertNil(StatusItemClickPolicy.target(for: item, pid: 42, windows: unrelated, ownerAtCenter: nil), "nothing attributable")
+    }
+
+    func testTargetRefusesWhenTheOwnersStatusWindowsDoNotMatch() {
+        let elsewhere = [Window(id: 10, pid: 42, layer: 25, bounds: item.offsetBy(dx: 40, dy: 0))]
+        XCTAssertNil(StatusItemClickPolicy.target(for: item, pid: 42, windows: elsewhere, ownerAtCenter: 42))
+        let huge = CGRect(x: 0, y: 0, width: 5000, height: 24)
+        XCTAssertNil(StatusItemClickPolicy.target(for: huge, pid: 42, windows: [], ownerAtCenter: 42))
+    }
+
+    func testShelfPressFollowUp() {
+        typealias F = ShelfPressFollowUp
+        XCTAssertEqual(F.decide(delivered: false, menuFound: false, ownerOpenedWindows: false), .forwardClick)
+        XCTAssertEqual(F.decide(delivered: true, menuFound: true, ownerOpenedWindows: true), .showMenu)
+        // The press opened the app's own panel: a second (forwarded) click would close it again.
+        XCTAssertEqual(F.decide(delivered: true, menuFound: false, ownerOpenedWindows: true), .leaveOpen)
+        XCTAssertEqual(F.decide(delivered: true, menuFound: false, ownerOpenedWindows: false), .forwardClick)
     }
 
     func testClickPointRequiresMenuBarAndAvoidsTheNotch() {

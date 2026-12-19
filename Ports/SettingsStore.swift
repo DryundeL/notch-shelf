@@ -42,6 +42,8 @@ struct ShelfSettings: Codable, Equatable, Sendable {
     var menuSearchHotKey = HotKey(keyCode: 49, carbonModifiers: 0x1000 | 0x0800 | 0x0100)
     var menuIndexPersistenceEnabled = true
     var menuIndexExcludedBundleIDs: [String] = []
+    /// How much of the bubble's glass lets the background through: 0 = the system glass, at most 80.
+    var bubbleTransparencyPercent = 0
     let schemaVersion: Int
     var launchAtLogin: Bool
     var animationsEnabled: Bool
@@ -61,7 +63,8 @@ struct ShelfSettings: Codable, Equatable, Sendable {
         } &&
         menuSearchHotKey.isValid &&
         perDisplayModes.count <= 64 && perDisplayModes.keys.allSatisfy { !$0.isEmpty && $0.utf8.count <= 128 } &&
-        schemaVersion == 1 && (1...1000).contains(animationDurationMs) && (1...5000).contains(dismissDelayMs)
+        schemaVersion == 1 && (1...1000).contains(animationDurationMs) && (1...5000).contains(dismissDelayMs) &&
+        (0...80).contains(bubbleTransparencyPercent)
     }
 }
 
@@ -81,6 +84,7 @@ extension ShelfSettings {
         case schemaVersion, launchAtLogin, animationsEnabled, animationDurationMs, dismissDelayMs, menuBarSectionEnabled
         case fallbackMode, defaultDisplayMode, perDisplayModes, hiddenBundleIDs, menuBarSectionBundleIDs
         case menuSearchEnabled, menuSearchHotKey, menuIndexPersistenceEnabled, menuIndexExcludedBundleIDs
+        case bubbleTransparencyPercent
     }
 
     init(from decoder: any Decoder) throws {
@@ -101,6 +105,7 @@ extension ShelfSettings {
         menuSearchHotKey = try values.decodeIfPresent(HotKey.self, forKey: .menuSearchHotKey) ?? searchDefaults.menuSearchHotKey
         menuIndexPersistenceEnabled = try values.decodeIfPresent(Bool.self, forKey: .menuIndexPersistenceEnabled) ?? searchDefaults.menuIndexPersistenceEnabled
         menuIndexExcludedBundleIDs = try values.decodeIfPresent([String].self, forKey: .menuIndexExcludedBundleIDs) ?? []
+        bubbleTransparencyPercent = try values.decodeIfPresent(Int.self, forKey: .bubbleTransparencyPercent) ?? 0
     }
 }
 

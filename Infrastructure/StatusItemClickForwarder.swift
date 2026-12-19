@@ -16,7 +16,7 @@ struct ShelfItemClick: Equatable, Sendable {
     }
 }
 
-/// Delivers one synthetic click to a *visible* status item window of another process.
+/// Delivers one synthetic click to a *visible* status item of another process (its window, when the system lists it).
 /// Only window metadata (ID, owner PID, level, bounds) is read: no titles or contents,
 /// so Screen Recording is not needed. Command is never forwarded: Command-drag reorders items.
 @MainActor
@@ -54,13 +54,22 @@ final class StatusItemClickForwarder {
 
     /// Posts mouse down/up at the item. The cursor stays there, next to the menu it opens. Returns the owner's on-screen
     /// window IDs from just before the click, the baseline for detecting what the click opened.
-    func click(itemFrame: CGRect, window: StatusItemClickPolicy.WindowInfo, click: ShelfItemClick) -> Result<Set<CGWindowID>, Failure> {
+    /// PID of the Accessibility element at `point` (global, top-left), if any.
+    func ownerPID(at point: CGPoint) -> pid_t? {
+        var element: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &element) == .success,
+              let element else { return nil }
+        var pid: pid_t = 0
+        return AXUIElementGetPid(element, &pid) == .success && pid > 0 ? pid : nil
+    }
+
+    func click(itemFrame: CGRect, target: StatusItemClickPolicy.Target, click: ShelfItemClick) -> Result<Set<CGWindowID>, Failure> {
         guard CGPreflightPostEventAccess() else { return .failure(.noPostEventAccess) }
         let geometry = screenGeometry()
         guard let point = StatusItemClickPolicy.clickPoint(frame: itemFrame, menuBars: geometry.menuBars, blocked: geometry.blocked) else {
             return .failure(.notVisible)
         }
-        let baseline = Set(windows().filter { $0.pid == window.pid }.map(\.id))
+        let baseline = Set(windows().filter { $0.pid == target.pid }.map(\.id))
         let source = CGEventSource(stateID: .hidSystemState)
         let (down, up, button): (CGEventType, CGEventType, CGMouseButton) = click.secondary
             ? (.rightMouseDown, .rightMouseUp, .right) : (.leftMouseDown, .leftMouseUp, .left)
@@ -75,8 +84,10 @@ final class StatusItemClickForwarder {
         for event in [downEvent, upEvent] {
             event.flags = flags
             event.setIntegerValueField(.mouseEventClickState, value: 1)
-            event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(window.id))
-            event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(window.id))
+            if let windowID = target.windowID {
+                event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(windowID))
+                event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(windowID))
+            }
             event.post(tap: .cgSessionEventTap)
         }
         return .success(baseline)

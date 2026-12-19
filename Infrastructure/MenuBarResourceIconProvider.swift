@@ -93,17 +93,23 @@ final class MenuBarResourceIconProvider {
               source.size.height > 0, source.size.height <= 64,
               source.representations.allSatisfy({ $0.pixelsWide <= 512 && $0.pixelsHigh <= 256 }),
               let image = source.copy() as? NSImage else { return nil }
-        image.isTemplate = source.isTemplate || name.lowercased().contains("template") || isMonochrome(image)
+        image.isTemplate = source.isTemplate || name.lowercased().contains("template") || isTemplateGlyph(image)
         return image
     }
 
-    private func isMonochrome(_ image: NSImage) -> Bool {
+    /// A glyph the menu bar would tint: every visible pixel is grey, or every one is near-black once weighted by its alpha (some apps
+    /// ship a slightly tinted black glyph and mark it as a template only in code).
+    private func isTemplateGlyph(_ image: NSImage) -> Bool {
         guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil), cgImage.width <= 512, cgImage.height <= 256 else { return false }
         let bitmap = NSBitmapImageRep(cgImage: cgImage)
+        var grey = true, dark = true
         for y in stride(from: 0, to: bitmap.pixelsHigh, by: 1) {
             for x in stride(from: 0, to: bitmap.pixelsWide, by: 1) {
                 guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB), color.alphaComponent > 0.01 else { continue }
-                if abs(color.redComponent - color.greenComponent) > 0.02 || abs(color.greenComponent - color.blueComponent) > 0.02 { return false }
+                if abs(color.redComponent - color.greenComponent) > 0.02 || abs(color.greenComponent - color.blueComponent) > 0.02 { grey = false }
+                // Weighted by alpha: antialiased rims are lighter but almost transparent.
+                if max(color.redComponent, color.greenComponent, color.blueComponent) * color.alphaComponent > 0.2 { dark = false }
+                if !grey && !dark { return false }
             }
         }
         return true

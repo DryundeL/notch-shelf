@@ -27,6 +27,97 @@ extension MenuBarScanner {
         return result == .success || result == .cannotComplete
     }
 
+    enum OpenedMenu: Sendable {
+        case notDelivered
+        case noMenu
+        case menu([MenuEntry])
+    }
+
+    /// For an item whose menu exists only while open (its children cannot be read when closed): presses it, the icon
+    /// itself staying hidden, reads the menu that opens and closes it again. Every enabled leaf gets a token for
+    /// `performMenuAction`, which reopens the menu and presses exactly that path.
+    func openedMenuSnapshot(_ id: UUID) async -> OpenedMenu {
+        menuActions.removeAll()
+        openedMenuActions.removeAll()
+        guard let menu = await pressAndWaitForMenu(id) else { return pressDelivered ? .noMenu : .notDelivered }
+        let read = readIndexMenu(menu)
+        _ = AXUIElementPerformAction(menu, kAXCancelAction as CFString)
+        let (entries, actions) = Self.attachOpenedMenuActions(read)
+        openedMenuActions = actions.mapValues { (id, $0) }
+        return .menu(entries)
+    }
+
+    /// Reopens the menu of the item a token came from and presses the token's path (see `perform(_:in:)`).
+    func performOpenedMenuAction(_ token: UUID) async -> String? {
+        guard let (id, entry) = openedMenuActions[token] else { return nil }
+        openedMenuActions.removeAll()
+        guard let menu = await pressAndWaitForMenu(id) else { return L("Меню значка не открылось. Ничего не нажато.") }
+        switch await perform(entry, in: AXElementRef(menu)) {
+        case .performed: return L("Пункт выполнен.")
+        case .refused, .itemNotFound: return L("Меню изменилось. Откройте его снова.")
+        case .disabled: return L("Пункт сейчас недоступен.")
+        case .unavailable(let message): return message
+        }
+    }
+
+    /// Tags every leaf that `indexEntries` would index, and that is enabled, with a fresh token mapped to its entry.
+    nonisolated static func attachOpenedMenuActions(_ menu: [MenuEntry]) -> (entries: [MenuEntry], actions: [UUID: MenuIndexEntry]) {
+        struct Key: Hashable { let path: [String]; let positions: [Int] }
+        var byKey: [Key: MenuIndexEntry] = [:]
+        for entry in indexEntries(from: menu) where entry.enabled { byKey[Key(path: entry.path, positions: entry.positions)] = entry }
+        var actions: [UUID: MenuIndexEntry] = [:]
+        func tag(_ nodes: [MenuEntry], path: [String], positions: [Int]) -> [MenuEntry] {
+            nodes.map { node in
+                let key = Key(path: path + [node.title], positions: positions + [node.position])
+                var token: UUID?
+                if node.children.isEmpty, let entry = byKey[key] {
+                    token = UUID()
+                    actions[token!] = entry
+                }
+                return MenuEntry(actionID: token, title: node.title, enabled: node.enabled, checked: node.checked,
+                                 separator: node.separator, children: tag(node.children, path: key.path, positions: key.positions),
+                                 position: node.position, truncated: node.truncated, siblingsIncomplete: node.siblingsIncomplete)
+            }
+        }
+        return (tag(menu, path: [], positions: []), actions)
+    }
+
+    /// Presses the item (short AX timeout: an app in menu tracking answers late) and waits up to 1 s for its `AXMenu`:
+    /// a child of the item, or failing that a menu of the owner's application that was not there before the press.
+    private func pressAndWaitForMenu(_ id: UUID) async -> AXUIElement? {
+        pressDelivered = false
+        guard let element = elements[id], let pid = candidates.first(where: { $0.id == id })?.pid else { return nil }
+        let application = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(element, 0.5)
+        AXUIElementSetMessagingTimeout(application, 0.5)
+        defer { AXUIElementSetMessagingTimeout(element, 0); AXUIElementSetMessagingTimeout(application, 0) }
+        let before = Self.menus(of: application)
+        guard pressStatusItem(id) else { return nil }
+        pressDelivered = true
+        let deadline = ContinuousClock.now.advanced(by: .seconds(1))
+        while ContinuousClock.now < deadline, !Task.isCancelled {
+            if let menu = Self.submenu(of: element) { return menu }
+            if let menu = Self.menus(of: application).first(where: { candidate in !before.contains { CFEqual($0, candidate) } }) {
+                return menu
+            }
+            do { try await Task.sleep(for: .milliseconds(40)) } catch { return nil }
+        }
+        return nil
+    }
+
+    private nonisolated static func menus(of application: AXUIElement) -> [AXUIElement] {
+        var value: CFArray?
+        guard AXUIElementCopyAttributeValues(application, kAXChildrenAttribute as CFString, 0, 64, &value) == .success,
+              let children = value as? [AnyObject] else { return [] }
+        return children.compactMap { object in
+            guard CFGetTypeID(object) == AXUIElementGetTypeID() else { return nil }
+            let element = unsafeDowncast(object, to: AXUIElement.self)
+            var role: CFTypeRef?
+            return AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) == .success
+                && role as? String == kAXMenuRole ? element : nil
+        }
+    }
+
     /// `indexSnapshot(menu:)` for a menu handed over from the main actor.
     func indexSnapshot(menu: AXElementRef) -> [MenuIndexEntry] { indexSnapshot(menu: menu.element) }
 

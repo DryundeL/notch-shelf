@@ -40,6 +40,11 @@ enum ShelfAnimationPolicy {
         guard settings.isValid, settings.animationsEnabled, !reduceMotion else { return 0 }
         return Double(settings.animationDurationMs) / 1000
     }
+
+    /// Opacity of the bubble's glass for the transparency setting (0...80 %); icons and text stay opaque.
+    static func glassOpacity(transparencyPercent: Int) -> CGFloat {
+        1 - CGFloat(min(max(transparencyPercent, 0), 80)) / 100
+    }
 }
 
 /// Never exclude the manager or system applications from an experimental allow-list.
