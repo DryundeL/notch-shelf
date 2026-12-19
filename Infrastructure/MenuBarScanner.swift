@@ -17,8 +17,12 @@ actor MenuBarScanner {
         var identity = MenuItemIdentity(axIdentifier: nil, position: 0, ownerItemCount: 1)
     }
     private(set) var elements: [UUID: AXUIElement] = [:]
-    private var candidates: [Candidate] = []
-    private var menuActions: [UUID: (AXUIElement, String)] = [:]
+    var candidates: [Candidate] = []
+    var menuActions: [UUID: (AXUIElement, String)] = [:]
+    /// Tokens of a menu read while open (`openedMenuSnapshot`): the item and the exact path to press.
+    var openedMenuActions: [UUID: (UUID, MenuIndexEntry)] = [:]
+    /// Whether the last `pressAndWaitForMenu` delivered its press.
+    var pressDelivered = false
 
     nonisolated static func scanOrder(_ processes: [Process]) -> [Process] {
         processes.sorted { ($0.bundleID, $0.pid) < ($1.bundleID, $1.pid) }
@@ -287,6 +291,7 @@ extension MenuBarScanner {
     /// Reads only the selected item's exposed menu. Never opens it at the old location.
     func menuSnapshot(_ id: UUID) -> [MenuEntry] {
         menuActions.removeAll()
+        openedMenuActions.removeAll()
         guard AXIsProcessTrusted(), let element = elements[id], !Task.isCancelled else { return [] }
         let deadline = ContinuousClock.now.advanced(by: .seconds(2))
         var remaining = 128
@@ -414,7 +419,8 @@ extension MenuBarScanner {
         return level
     }
 
-    func performMenuAction(_ id: UUID) -> String {
+    func performMenuAction(_ id: UUID) async -> String {
+        if AXIsProcessTrusted(), !Task.isCancelled, let message = await performOpenedMenuAction(id) { return message }
         guard AXIsProcessTrusted(), !Task.isCancelled, let (element, expectedTitle) = menuActions[id] else {
             return L("Действие устарело или Accessibility недоступен. Откройте меню заново.")
         }

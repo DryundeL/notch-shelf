@@ -179,3 +179,5 @@
 "У файла индекса меню небезопасные права доступа, он не прочитан. «Очистить индекс» удалит его." = "The menu index file has unsafe permissions and was not read. “Clear index” will delete it.";
 "Файл индекса меню повреждён или не читается. Он оставлен без изменений; «Очистить индекс» удалит его." = "The menu index file is damaged or unreadable. It was left unchanged; “Clear index” will delete it.";
 "Файл индекса меню создан другой версией приложения. Он оставлен без изменений; «Очистить индекс» удалит его." = "The menu index file was created by another version of the app. It was left unchanged; “Clear index” will delete it.";
+"Меню изменилось. Откройте его снова." = "The menu changed. Open it again.";
+"Значок открыл собственное окно приложения." = "The icon opened the app's own window.";

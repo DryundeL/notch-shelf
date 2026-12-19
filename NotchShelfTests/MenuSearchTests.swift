@@ -557,6 +557,25 @@ final class MenuSnapshotIndexTests: XCTestCase {
         XCTAssertEqual(result.map(\.duplicatedTitle), [[true], [false, false]])
     }
 
+    /// A menu that exists only while open is shown in the shelf; each enabled leaf gets a token that maps
+    /// to its exact path, re-found in the reopened menu at execution.
+    func testOpenedMenuTokensMapEnabledLeavesToTheirPaths() {
+        let menu = [entry("Connect", position: 0), entry("", position: 1, separator: true),
+                    entry("Off", position: 2, enabled: false),
+                    entry("Work", position: 3, children: [entry("Quit", position: 0), entry("Quit", position: 1)])]
+        let (entries, actions) = MenuBarScanner.attachOpenedMenuActions(menu)
+        XCTAssertEqual(entries.map(\.title), ["Connect", "", "Off", "Work"])
+        XCTAssertNil(entries[1].actionID, "separator")
+        XCTAssertNil(entries[2].actionID, "disabled leaf")
+        XCTAssertNil(entries[3].actionID, "submenu parent")
+        let connect = try! XCTUnwrap(entries[0].actionID)
+        XCTAssertEqual(actions[connect]?.path, ["Connect"])
+        let second = try! XCTUnwrap(entries[3].children[1].actionID)
+        XCTAssertEqual(actions[second], MenuIndexEntry(path: ["Work", "Quit"], positions: [3, 1], enabled: true, checked: false,
+                                                       duplicatedTitle: [false, true]))
+        XCTAssertEqual(actions.count, 3)
+    }
+
     func testDisabledLeafIsKeptWithEnabledFlag() {
         let result = MenuBarScanner.indexEntries(from: [entry("Off", position: 3, enabled: false)])
         XCTAssertEqual(result.count, 1)

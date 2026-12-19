@@ -1274,6 +1274,37 @@ final class StatusItemClickPolicyTests: XCTestCase {
         XCTAssertNil(StatusItemClickPolicy.clickPoint(frame: CGRect(x: CGFloat.nan, y: 0, width: 10, height: 10), menuBars: [], blocked: []))
     }
 
+    func testTargetUsesTheMatchingStatusWindow() {
+        let own = Window(id: 7, pid: 42, layer: 25, bounds: item)
+        XCTAssertEqual(StatusItemClickPolicy.target(for: item, pid: 42, windows: [own], ownerAtCenter: nil),
+                       .init(pid: 42, windowID: 7))
+    }
+
+    /// macOS 27.3 lists no status item windows of other apps: the AX owner under the item's centre attributes the click.
+    func testTargetFallsBackToTheAccessibilityOwnerWhenNoStatusWindowsAreListed() {
+        let unrelated = [Window(id: 3, pid: 42, layer: 0, bounds: .zero), Window(id: 8, pid: 43, layer: 25, bounds: item)]
+        XCTAssertEqual(StatusItemClickPolicy.target(for: item, pid: 42, windows: unrelated, ownerAtCenter: 42),
+                       .init(pid: 42, windowID: nil))
+        XCTAssertNil(StatusItemClickPolicy.target(for: item, pid: 42, windows: unrelated, ownerAtCenter: 43), "another app is there")
+        XCTAssertNil(StatusItemClickPolicy.target(for: item, pid: 42, windows: unrelated, ownerAtCenter: nil), "nothing attributable")
+    }
+
+    func testTargetRefusesWhenTheOwnersStatusWindowsDoNotMatch() {
+        let elsewhere = [Window(id: 10, pid: 42, layer: 25, bounds: item.offsetBy(dx: 40, dy: 0))]
+        XCTAssertNil(StatusItemClickPolicy.target(for: item, pid: 42, windows: elsewhere, ownerAtCenter: 42))
+        let huge = CGRect(x: 0, y: 0, width: 5000, height: 24)
+        XCTAssertNil(StatusItemClickPolicy.target(for: huge, pid: 42, windows: [], ownerAtCenter: 42))
+    }
+
+    func testShelfPressFollowUp() {
+        typealias F = ShelfPressFollowUp
+        XCTAssertEqual(F.decide(delivered: false, menuFound: false, ownerOpenedWindows: false), .forwardClick)
+        XCTAssertEqual(F.decide(delivered: true, menuFound: true, ownerOpenedWindows: true), .showMenu)
+        // The press opened the app's own panel: a second (forwarded) click would close it again.
+        XCTAssertEqual(F.decide(delivered: true, menuFound: false, ownerOpenedWindows: true), .leaveOpen)
+        XCTAssertEqual(F.decide(delivered: true, menuFound: false, ownerOpenedWindows: false), .forwardClick)
+    }
+
     func testClickPointRequiresMenuBarAndAvoidsTheNotch() {
         let bar = CGRect(x: 0, y: 0, width: 1512, height: 38)
         let notch = CGRect(x: 662, y: 0, width: 188, height: 38)

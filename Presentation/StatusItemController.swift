@@ -348,9 +348,31 @@ final class StatusItemController: NSObject, NSWindowDelegate, NSMenuDelegate {
                 if click.option { self.forwardClick(to: candidate, click: click); return }
                 self.pressTask = Task { [weak self] in
                     guard let self else { return }
-                    let menu = await self.scanner.menuSnapshot(id)
+                    var menu = await self.scanner.menuSnapshot(id)
+                    if menu.isEmpty {
+                        // The menu may exist only while open: press the hidden item, read the menu and close it.
+                        let baseline = Set(self.clickForwarder.windows().filter { $0.pid == candidate.pid }.map(\.id))
+                        let opened = await self.scanner.openedMenuSnapshot(id)
+                        let found: [MenuBarScanner.MenuEntry]?
+                        if case .menu(let entries) = opened { found = entries } else { found = nil }
+                        if case .notDelivered = opened {} else { try? await Task.sleep(for: .milliseconds(150)) }
+                        let ownerOpened = !StatusItemClickPolicy.openedWindows(before: baseline, now: self.clickForwarder.windows(),
+                                                                               pid: candidate.pid).isEmpty
+                        let delivered: Bool
+                        if case .notDelivered = opened { delivered = false } else { delivered = true }
+                        switch ShelfPressFollowUp.decide(delivered: delivered, menuFound: found != nil, ownerOpenedWindows: ownerOpened) {
+                        case .showMenu: menu = found ?? []
+                        case .forwardClick:
+                            self.pressTask = nil
+                            self.forwardClick(to: candidate, click: click); return
+                        case .leaveOpen:
+                            self.pressTask = nil
+                            self.shelf.cancelContextMenuRequest(L("Значок открыл собственное окно приложения."))
+                            return
+                        }
+                    }
                     self.pressTask = nil
-                    // No AX menu (popover, slider, custom view, lazy menu): the original handles the click.
+                    // No AX menu (popover, slider, custom view): the original handles the click.
                     if menu.isEmpty { self.forwardClick(to: candidate, click: click); return }
                     self.shelf.showContextMenu(menu, for: id) { [weak self] actionID in
                         guard let self, self.pressTask == nil else { return }
@@ -434,23 +456,24 @@ final class StatusItemController: NSObject, NSWindowDelegate, NSMenuDelegate {
     private func sendForwardedClick(_ candidate: MenuBarScanner.Candidate, click: ShelfItemClick, model: SettingsModel,
                                     requireReveal: Bool) async -> Result<Set<CGWindowID>, ForwardFailure> {
         let pid = candidate.pid
-        // The menu bar lays the item out asynchronously; require the same window twice in a row.
-        var target: (frame: CGRect, window: StatusItemClickPolicy.WindowInfo)?
-        var previous: StatusItemClickPolicy.WindowInfo?
+        // The menu bar lays the item out asynchronously; require the same frame and target twice in a row.
+        var target: (frame: CGRect, target: StatusItemClickPolicy.Target)?
+        var previous: (frame: CGRect, target: StatusItemClickPolicy.Target)?
         for _ in 0..<16 {
             do { try await Task.sleep(for: .milliseconds(50)) } catch { return .failure(ForwardFailure(message: nil)) }
             if requireReveal {
                 guard model.revealedBundleID == candidate.bundleID else { return .failure(ForwardFailure(message: L("Операция отменена."))) }
             }
             guard let frame = await scanner.itemFrame(candidate.id),
-                  let window = StatusItemClickPolicy.statusWindow(for: frame, pid: pid, windows: clickForwarder.windows()) else {
+                  let found = StatusItemClickPolicy.target(for: frame, pid: pid, windows: clickForwarder.windows(),
+                                                           ownerAtCenter: clickForwarder.ownerPID(at: CGPoint(x: frame.midX, y: frame.midY))) else {
                 previous = nil; continue
             }
-            if window == previous { target = (frame, window); break }
-            previous = window
+            if let previous, previous.frame == frame, previous.target == found { target = (frame, found); break }
+            previous = (frame, found)
         }
         guard let target else { return .failure(ForwardFailure(message: L("Значок не появился в строке меню. Возможно, ему не хватает места рядом с вырезом."))) }
-        switch clickForwarder.click(itemFrame: target.frame, window: target.window, click: click) {
+        switch clickForwarder.click(itemFrame: target.frame, target: target.target, click: click) {
         case .success(let value): return .success(value)
         case .failure(.noPostEventAccess): return .failure(ForwardFailure(message: L("macOS не разрешила отправку событий. Проверьте доступ Accessibility.")))
         case .failure(.notVisible): return .failure(ForwardFailure(message: L("Значок оказался за вырезом или вне строки меню; клик не отправлен.")))

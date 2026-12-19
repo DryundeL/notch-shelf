@@ -1,6 +1,22 @@
 import CoreGraphics
 import Foundation
 
+/// What a shelf click does after pressing a status item whose menu exists only while open.
+enum ShelfPressFollowUp: Equatable, Sendable {
+    /// The item's menu opened, was read and closed: show it in the shelf.
+    case showMenu
+    /// Nothing reached the app, or the press opened nothing: click the original item in the menu bar.
+    case forwardClick
+    /// The press opened the app's own panel or window: leave it, a second click would close it.
+    case leaveOpen
+
+    static func decide(delivered: Bool, menuFound: Bool, ownerOpenedWindows: Bool) -> ShelfPressFollowUp {
+        guard delivered else { return .forwardClick }
+        if menuFound { return .showMenu }
+        return ownerOpenedWindows ? .leaveOpen : .forwardClick
+    }
+}
+
 /// Pure rules for forwarding a shelf click to the original status item.
 /// All rectangles are global, top-left origin (Quartz/AX space), in points.
 enum StatusItemClickPolicy {
@@ -32,6 +48,22 @@ enum StatusItemClickPolicy {
                 && window.bounds.contains(CGPoint(x: frame.midX, y: frame.midY))
         }
         return matches.count == 1 ? matches[0] : nil
+    }
+
+    /// Where a forwarded click goes: the owner's status window, or no window at all when the system lists none.
+    struct Target: Equatable, Sendable {
+        let pid: pid_t
+        let windowID: CGWindowID?
+    }
+
+    /// The only matching status window of `pid`. When the system lists no status windows of `pid` at all
+    /// (macOS 27.3 hides other apps' status item windows from the window list), the Accessibility owner of
+    /// the item's centre must be `pid`. Listed windows that do not match are still a refusal.
+    static func target(for frame: CGRect, pid: pid_t, windows: [WindowInfo], ownerAtCenter: pid_t?) -> Target? {
+        guard isPlausibleItemFrame(frame), pid > 0 else { return nil }
+        if let window = statusWindow(for: frame, pid: pid, windows: windows) { return Target(pid: pid, windowID: window.id) }
+        guard !windows.contains(where: { $0.pid == pid && $0.layer == statusLayer }), ownerAtCenter == pid else { return nil }
+        return Target(pid: pid, windowID: nil)
     }
 
     /// Center of the item if it is really visible: inside some menu bar strip and clear of
