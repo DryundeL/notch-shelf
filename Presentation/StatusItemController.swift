@@ -499,7 +499,7 @@ final class StatusItemController: NSObject, NSWindowDelegate, NSMenuDelegate {
             if settingsModel?.visibilityBusy != true { refreshMenuBarItems(showReport: false, requestPermission: false) }
             return
         }
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 480),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 780, height: 600),
                               styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
         window.title = L("Notch Shelf — Настройки")
         window.isReleasedWhenClosed = false

@@ -433,38 +433,7 @@ struct SettingsView: View {
     @State private var recordingHotKey = false
     @State private var hotKeyMonitor: Any?
     @State private var recordingWindow: NSWindow?
-
-    private var menuSearchSection: some View {
-        Section(L("Поиск по меню")) {
-            Toggle(L("Поиск по меню"), isOn: Binding(
-                get: { model.settings.menuSearchEnabled },
-                set: { value in model.update { $0.menuSearchEnabled = value } }))
-            LabeledContent(L("Сочетание клавиш"), value: model.settings.menuSearchHotKey.displayString)
-            Button(recordingHotKey ? L("Нажмите сочетание… (Esc — отмена)") : L("Записать сочетание")) {
-                recordingHotKey ? stopRecording() : startRecording()
-            }
-            Toggle(L("Сохранять индекс между запусками"), isOn: Binding(
-                get: { model.settings.menuIndexPersistenceEnabled },
-                set: { value in model.update { $0.menuIndexPersistenceEnabled = value } }))
-            Button(L("Очистить индекс")) { model.onClearMenuIndex?() }
-            let excludable = Set(model.menuBarItems.map(\.bundleID)).union(model.settings.menuIndexExcludedBundleIDs).sorted()
-            if excludable.isEmpty {
-                Text(L("Список приложений появится после сканирования значков.")).font(.caption)
-            } else {
-                Text(L("Исключить из индекса:")).font(.caption)
-            }
-            ForEach(excludable, id: \.self) { bundleID in
-                Toggle(bundleID, isOn: Binding(
-                    get: { model.settings.menuIndexExcludedBundleIDs.contains(bundleID) },
-                    set: { excluded in model.update {
-                        $0.menuIndexExcludedBundleIDs.removeAll { $0 == bundleID }
-                        if excluded { $0.menuIndexExcludedBundleIDs.append(bundleID) }
-                    } }))
-            }
-            if let status = model.menuSearchStatus { Text(status).font(.caption).foregroundStyle(.red) }
-            if let storage = model.menuIndexStorageError { Text(storage).font(.caption).foregroundStyle(.red) }
-        }
-    }
+    @State private var pane: SettingsPane = .shelf
 
     private func startRecording() {
         stopRecording()
@@ -493,120 +462,347 @@ struct SettingsView: View {
         if wasRecording { model.onHotKeyRecordingChanged?(false) }
     }
 
-    var body: some View {
+    // MARK: Building blocks
+
+    /// Name of an application as people know it; the bundle ID only when nothing better is known.
+    private func appName(_ bundleID: String) -> String {
+        if let item = model.menuBarItems.first(where: { $0.bundleID == bundleID }),
+           let name = NSRunningApplication(processIdentifier: item.pid)?.localizedName { return name }
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            return FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
+        }
+        return bundleID
+    }
+
+    private func appRow(_ bundleID: String, note: String? = nil) -> some View {
+        HStack(spacing: 10) {
+            AppIconView(bundleID: bundleID)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(appName(bundleID))
+                if let note { Text(note).font(.caption).foregroundStyle(.secondary) }
+            }
+        }
+        .help(bundleID)
+    }
+
+    private func hint(_ text: String) -> some View {
+        Text(text).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func warning(_ text: String) -> some View {
+        Label(text, systemImage: "exclamationmark.triangle.fill")
+            .foregroundStyle(.orange).font(.callout).fixedSize(horizontal: false, vertical: true)
+    }
+
+    // MARK: Shelf
+
+    private var shelfTab: some View {
         Form {
-            Section(L("Общие")) {
-                Picker(L("Язык приложения"), selection: $language) {
+            Section {
+                if model.visibilityPausedAfterCrash {
+                    warning(L("Прошлый запуск завершился с ошибкой, поэтому все значки сейчас на месте. Нажмите «Применить выбор», чтобы снова спрятать отмеченные."))
+                }
+                inventoryStatus
+                let bundleIDs = Array(Set(model.menuBarItems.map(\.bundleID)).union(model.pendingHiddenBundleIDs)).sorted {
+                    appName($0).localizedCaseInsensitiveCompare(appName($1)) == .orderedAscending
+                }
+                ForEach(bundleIDs, id: \.self) { bundleID in
+                    let available = model.iconAvailableBundleIDs.contains(bundleID)
+                    let found = model.menuBarItems.contains { $0.bundleID == bundleID }
+                    Toggle(isOn: Binding(
+                        get: { model.pendingHiddenBundleIDs.contains(bundleID) },
+                        set: { if $0 && available { model.pendingHiddenBundleIDs.insert(bundleID) } else { model.pendingHiddenBundleIDs.remove(bundleID) } })) {
+                        appRow(bundleID, note: !found ? L("Сейчас не запущено") : (available ? nil : L("Нельзя спрятать: не удалось найти его значок")))
+                    }
+                    .disabled(model.visibilityBusy || !available || bundleID.hasPrefix("com.apple.") || bundleID == Bundle.main.bundleIdentifier)
+                }
+            } header: {
+                Label(L("Что спрятать в шторку"), systemImage: "eye.slash")
+            } footer: {
+                hint(L("Отмеченные значки исчезнут из строки меню и появятся в шторке — она открывается, когда вы наводите курсор на вырез экрана."))
+            }
+            Section {
+                HStack {
+                    Button {
+                        if let applySelection { applySelection() } else { model.applyHiddenApplications() }
+                    } label: { Label(L("Применить выбор"), systemImage: "checkmark") }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(model.visibilityBusy || model.inventoryState != .ready)
+                    .help(L("Спрятать отмеченные значки и вернуть остальные"))
+                    Button { model.revealAll() } label: { Label(L("Вернуть все значки"), systemImage: "arrow.uturn.backward") }
+                        .help(L("Показать все значки в строке меню, ничего не прятать"))
+                    Spacer()
+                    if model.visibilityBusy { ProgressView().controlSize(.small) }
+                }
+                if !model.visibilityMessage.isEmpty {
+                    Label(model.visibilityMessage, systemImage: "info.circle").font(.callout).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } footer: {
+                hint(L("Спрятать можно не каждое приложение: NotchShelf должен найти картинку его значка. Системные значки Apple остаются на месте."))
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    @ViewBuilder private var inventoryStatus: some View {
+        HStack(alignment: .firstTextBaseline) {
+            switch model.inventoryState {
+            case .scanning:
+                ProgressView().controlSize(.small)
+                Text(L("Ищем значки в строке меню…")).foregroundStyle(.secondary)
+            case .permissionRequired:
+                Label(L("Нужно разрешение «Универсальный доступ», чтобы видеть значки других приложений."), systemImage: "lock.shield")
+                    .fixedSize(horizontal: false, vertical: true)
+            case .empty:
+                Label(L("Значки не найдены. Проверьте разрешение «Универсальный доступ» и обновите список."), systemImage: "questionmark.circle")
+                    .fixedSize(horizontal: false, vertical: true)
+            case .notLoaded:
+                Label(L("Список приложений ещё не загружен."), systemImage: "list.bullet")
+            case .ready:
+                Label(L("Найдено приложений: %@", String(describing: Set(model.menuBarItems.map(\.bundleID)).count)), systemImage: "checkmark.circle")
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            if let refreshInventory {
+                if model.inventoryState == .permissionRequired {
+                    Button(L("Разрешить…"), action: refreshInventory).buttonStyle(.borderedProminent)
+                        .disabled(model.visibilityBusy)
+                } else {
+                    Button(action: refreshInventory) { Label(L("Обновить"), systemImage: "arrow.clockwise") }
+                        .disabled(model.inventoryState == .scanning || model.visibilityBusy)
+                        .help(L("Заново найти значки в строке меню"))
+                }
+            }
+        }
+    }
+
+    // MARK: Appearance
+
+    private var appearanceTab: some View {
+        Form {
+            Section {
+                Picker(selection: Binding(
+                    get: { model.settings.defaultDisplayMode },
+                    set: { value in model.update { $0.defaultDisplayMode = value } })) {
+                    Text(L("Под вырезом, если он есть")).tag(ShelfSettings.DisplayMode.automatic)
+                    Text(L("Под значком NotchShelf")).tag(ShelfSettings.DisplayMode.floating)
+                } label: { Label(L("Где открывать шторку"), systemImage: "rectangle.topthird.inset.filled") }
+                LabeledContent {
+                    HStack(spacing: 8) {
+                        Image(systemName: "circle.fill").foregroundStyle(.secondary).help(L("Плотнее"))
+                        Slider(value: Binding(
+                            get: { Double(model.settings.bubbleTransparencyPercent) },
+                            set: { value in model.update { $0.bubbleTransparencyPercent = Int(value.rounded()) } }),
+                               in: 0...80, step: 10)
+                        Image(systemName: "circle.dotted").foregroundStyle(.secondary).help(L("Прозрачнее"))
+                        Text("\(model.settings.bubbleTransparencyPercent)%").monospacedDigit().frame(width: 40, alignment: .trailing)
+                    }
+                } label: { Label(L("Прозрачность фона"), systemImage: "drop.halffull") }
+            } header: {
+                Label(L("Шторка"), systemImage: "capsule")
+            } footer: {
+                hint(L("Прозрачность 0% — как у системных панелей macOS. Значки и текст всегда остаются чёткими. Изменения видны при следующем открытии шторки."))
+            }
+            Section {
+                Toggle(isOn: Binding(
+                    get: { model.settings.animationsEnabled },
+                    set: { value in model.update { $0.animationsEnabled = value } })) {
+                    Label(L("Плавное появление"), systemImage: "wand.and.stars")
+                }
+                Stepper(value: Binding(
+                    get: { model.settings.animationDurationMs },
+                    set: { value in model.update { $0.animationDurationMs = value } }), in: 1...1000, step: 10) {
+                    Label(L("Длительность: %@ мс", String(describing: model.settings.animationDurationMs)), systemImage: "timer")
+                }
+                .disabled(!model.settings.animationsEnabled)
+            } header: {
+                Label(L("Анимация"), systemImage: "sparkles")
+            } footer: {
+                hint(L("Чем меньше миллисекунд, тем быстрее. Если в macOS включено «Уменьшить движение», анимации не будет."))
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    // MARK: Menu search
+
+    private var menuSearchTab: some View {
+        Form {
+            Section {
+                Toggle(isOn: Binding(
+                    get: { model.settings.menuSearchEnabled },
+                    set: { value in model.update { $0.menuSearchEnabled = value } })) {
+                    Label(L("Включить поиск по меню"), systemImage: "power")
+                }
+                LabeledContent {
+                    HStack(spacing: 8) {
+                        Text(recordingHotKey ? L("Нажмите сочетание…") : model.settings.menuSearchHotKey.displayString)
+                            .font(.system(.body, design: .rounded).weight(.medium))
+                            .padding(.horizontal, 8).padding(.vertical, 3)
+                            .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.15)))
+                        Button(recordingHotKey ? L("Отмена") : L("Изменить")) {
+                            recordingHotKey ? stopRecording() : startRecording()
+                        }
+                        .help(L("Нажмите «Изменить», затем нужное сочетание с ⌘, ⌥, ⌃ или ⇧. Esc — отмена."))
+                    }
+                } label: { Label(L("Сочетание клавиш"), systemImage: "keyboard") }
+                if let status = model.menuSearchStatus { warning(status) }
+            } header: {
+                Label(L("Поиск по меню"), systemImage: "magnifyingglass")
+            } footer: {
+                hint(L("Нажмите сочетание клавиш и начните печатать: NotchShelf найдёт нужный пункт в меню значков строки меню — даже спрятанных в шторку."))
+            }
+            Section {
+                Toggle(isOn: Binding(
+                    get: { model.settings.menuIndexPersistenceEnabled },
+                    set: { value in model.update { $0.menuIndexPersistenceEnabled = value } })) {
+                    Label(L("Помнить меню после перезапуска"), systemImage: "clock.arrow.circlepath")
+                }
+                Button(role: .destructive) { model.onClearMenuIndex?() } label: {
+                    Label(L("Забыть все запомненные меню"), systemImage: "trash")
+                }
+                if let storage = model.menuIndexStorageError { warning(storage) }
+            } header: {
+                Label(L("Память"), systemImage: "internaldrive")
+            } footer: {
+                hint(L("Названия пунктов меню хранятся только на этом Mac."))
+            }
+            Section {
+                let excludable = Set(model.menuBarItems.map(\.bundleID)).union(model.settings.menuIndexExcludedBundleIDs).sorted {
+                    appName($0).localizedCaseInsensitiveCompare(appName($1)) == .orderedAscending
+                }
+                if excludable.isEmpty {
+                    hint(L("Приложения появятся здесь после поиска значков на вкладке «Шторка»."))
+                }
+                ForEach(excludable, id: \.self) { bundleID in
+                    Toggle(isOn: Binding(
+                        get: { model.settings.menuIndexExcludedBundleIDs.contains(bundleID) },
+                        set: { excluded in model.update {
+                            $0.menuIndexExcludedBundleIDs.removeAll { $0 == bundleID }
+                            if excluded { $0.menuIndexExcludedBundleIDs.append(bundleID) }
+                        } })) { appRow(bundleID) }
+                }
+            } header: {
+                Label(L("Не искать в этих приложениях"), systemImage: "hand.raised")
+            } footer: {
+                hint(L("Меню отмеченных приложений не читается и не сохраняется."))
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    // MARK: Displays
+
+    private var displaysTab: some View {
+        Form {
+            Section {
+                ForEach(model.displays, id: \.runtimeID) { display in
+                    let icon = display.hasNotch ? "laptopcomputer" : "display"
+                    if let key = display.profileKey, model.displays.filter({ $0.profileKey == key }).count == 1 {
+                        Picker(selection: Binding(
+                            get: { model.settings.perDisplayModes[key]?.rawValue ?? "inherit" },
+                            set: { value in model.update { $0.perDisplayModes[key] = ShelfSettings.DisplayMode(rawValue: value) } })) {
+                            Text(L("Как на вкладке «Вид»")).tag("inherit")
+                            Text(L("Под вырезом, если он есть")).tag("automatic")
+                            if display.hasNotch { Text(L("Всегда под вырезом")).tag("notch") }
+                            Text(L("Под значком NotchShelf")).tag("floating")
+                            Text(L("Не показывать шторку")).tag("minimal")
+                        } label: { Label(display.name, systemImage: icon) }
+                    } else {
+                        LabeledContent { Text(L("Под значком NotchShelf")).foregroundStyle(.secondary) } label: {
+                            Label(display.name, systemImage: icon)
+                        }
+                        .help(L("Этот экран нельзя надёжно отличить от другого такого же, поэтому для него нет своей настройки."))
+                    }
+                }
+            } header: {
+                Label(L("Шторка на каждом экране"), systemImage: "display.2")
+            } footer: {
+                hint(L("«Не показывать шторку» — клик по значку NotchShelf на этом экране открывает настройки. Изменения применяются при следующем открытии."))
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    // MARK: General
+
+    private var generalTab: some View {
+        Form {
+            Section {
+                Toggle(isOn: Binding(
+                    get: { model.loginItemStatus.isRegistered },
+                    set: { model.setLaunchAtLogin($0) })) {
+                    Label(L("Запускать при входе в систему"), systemImage: "power.circle")
+                }
+                if model.loginItemStatus == .requiresApproval {
+                    warning(L("Автозапуск нужно разрешить в системных настройках."))
+                    Button(L("Открыть объекты входа")) { model.openLoginItemSettings() }
+                } else if model.loginItemStatus == .notFound {
+                    hint(L("macOS пока не находит службу автозапуска. Попробуйте включить её; при отказе будет показан код ошибки."))
+                }
+                Picker(selection: $language) {
                     Text(L("Как в macOS")).tag("system")
                     Text("Русский").tag("ru")
                     Text("English").tag("en")
-                }
-                Text(L("Изменение языка применяется после перезапуска приложения.")).font(.caption)
-                Toggle(L("Запускать при входе"), isOn: Binding(
-                    get: { model.loginItemStatus.isRegistered },
-                    set: { model.setLaunchAtLogin($0) }))
-                if model.loginItemStatus == .requiresApproval {
-                    Text(L("Автозапуск зарегистрирован, но требуется разрешение в системных настройках."))
-                        .font(.caption)
-                    Button(L("Открыть объекты входа")) { model.openLoginItemSettings() }
-                } else if model.loginItemStatus == .notFound {
-                    Text(L("macOS пока не находит службу автозапуска. Попробуйте включить её; при отказе будет показан код ошибки.")).font(.caption)
-                }
+                } label: { Label(L("Язык приложения"), systemImage: "globe") }
+            } footer: {
+                hint(L("Новый язык включится после перезапуска NotchShelf."))
             }
-            Section(L("Оформление")) {
-                Picker(L("Положение панели"), selection: Binding(
-                    get: { model.settings.defaultDisplayMode },
-                    set: { value in model.update { $0.defaultDisplayMode = value } })) {
-                    Text(L("Автоматически")).tag(ShelfSettings.DisplayMode.automatic)
-                    Text(L("Под значком")).tag(ShelfSettings.DisplayMode.floating)
-                }
-                Toggle(L("Анимация панели"), isOn: Binding(
-                    get: { model.settings.animationsEnabled },
-                    set: { value in model.update { $0.animationsEnabled = value } }))
-                Stepper(L("Длительность: %@ мс", String(describing: model.settings.animationDurationMs)), value: Binding(
-                    get: { model.settings.animationDurationMs },
-                    set: { value in model.update { $0.animationDurationMs = value } }), in: 1...1000, step: 10)
-                    .disabled(!model.settings.animationsEnabled)
-            }
-            Section(L("Дисплеи")) {
-                ForEach(model.displays, id: \.runtimeID) { display in
-                    if let key = display.profileKey, model.displays.filter({ $0.profileKey == key }).count == 1 {
-                        Picker(display.name, selection: Binding(
-                            get: { model.settings.perDisplayModes[key]?.rawValue ?? "inherit" },
-                            set: { value in model.update { $0.perDisplayModes[key] = ShelfSettings.DisplayMode(rawValue: value) } })) {
-                            Text(L("Общее положение")).tag("inherit")
-                            Text(L("Автоматически")).tag("automatic")
-                            if display.hasNotch { Text(L("Под вырезом")).tag("notch") }
-                            Text(L("Под значком")).tag("floating")
-                            Text(L("Минимальный")).tag("minimal")
-                        }
-                    } else {
-                        LabeledContent(display.name, value: L("Под значком — профиль недоступен"))
-                    }
-                }
-                Text(L("Минимальный режим открывает настройки без панели. Изменения применяются при следующем клике по значку."))
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            Section(L("Режим строки меню")) {
-                Toggle(L("Разрешить скрытие через Command-перетаскивание"), isOn: Binding(
+        }
+        .formStyle(.grouped)
+    }
+
+    // MARK: Advanced
+
+    private var advancedTab: some View {
+        Form {
+            Section {
+                Toggle(isOn: Binding(
                     get: { model.settings.menuBarSectionEnabled },
-                    set: { value in model.update { $0.menuBarSectionEnabled = value } }))
-                Text(L("Удерживая Command, перенесите значок влево от NotchShelf, чтобы добавить его в скрываемую группу, или вправо, чтобы убрать. ЛКМ раскрывает группу, ПКМ открывает меню. Стрелка появляется только для непустой группы."))
-                    .font(.caption)
-            }
-            Section(L("Приложения в шторке")) {
-                Text(L("Выберите приложения, которые нужно убрать из строки меню. Их значки будут доступны в шторке."))
-                    .font(.caption)
-                if model.visibilityPausedAfterCrash {
-                    Text(L("Предыдущий сеанс завершился некорректно. Значки оставлены видимыми; для продолжения нажмите «Применить выбор»."))
-                        .font(.caption)
+                    set: { value in model.update { $0.menuBarSectionEnabled = value } })) {
+                    Label(L("Прятать значки перетаскиванием с ⌘"), systemImage: "command")
                 }
-                if let refreshInventory {
-                    Button(model.inventoryState == .permissionRequired ? L("Разрешить доступ и найти приложения…") : L("Обновить список приложений"), action: refreshInventory)
-                        .disabled(model.inventoryState == .scanning || model.visibilityBusy)
-                }
-                switch model.inventoryState {
-                case .scanning:
-                    ProgressView(L("Ищем значки в строке меню…"))
-                case .permissionRequired:
-                    Text(L("Нужен доступ Accessibility. После выдачи разрешения список обновится при возвращении в настройки."))
-                        .font(.caption)
-                case .empty:
-                    Text(L("Доступных для открытия значков не найдено. Проверьте Accessibility для установленной копии Notch Shelf и обновите список. Подробности — в отчёте диагностики."))
-                        .font(.caption)
-                case .notLoaded:
-                    Text(L("Нажмите «Обновить список приложений».")).font(.caption)
-                case .ready:
-                    Text(L("Доступных значков: %@", String(describing: model.menuBarItems.count))).font(.caption)
-                }
-                ForEach(Array(Set(model.menuBarItems.map(\.bundleID)).union(model.pendingHiddenBundleIDs)).sorted(), id: \.self) { bundleID in
-                    let item = model.menuBarItems.first(where: { $0.bundleID == bundleID })
-                        Toggle(isOn: Binding(
-                            get: { model.pendingHiddenBundleIDs.contains(bundleID) },
-                            set: { if $0 && model.iconAvailableBundleIDs.contains(bundleID) { model.pendingHiddenBundleIDs.insert(bundleID) } else { model.pendingHiddenBundleIDs.remove(bundleID) } })) {
-                            VStack(alignment: .leading) {
-                                Text(item.flatMap { NSRunningApplication(processIdentifier: $0.pid)?.localizedName } ?? L("%@ — не найдено", String(describing: bundleID)))
-                                if !model.iconAvailableBundleIDs.contains(bundleID) {
-                                    Text(L("Значок недоступен — скрытие отключено")).font(.caption).foregroundStyle(.secondary)
-                                }
-                            }
-                        }.disabled(model.visibilityBusy || !model.iconAvailableBundleIDs.contains(bundleID) || bundleID.hasPrefix("com.apple.") || bundleID == Bundle.main.bundleIdentifier)
-                }
-                Text(L("Скрыть можно только приложения, для которых найден значок в ресурсах владельца, без записи экрана. Если значок недоступен или неоднозначен, приложение остаётся в строке меню. Динамические состояния пока не синхронизируются."))
-                    .font(.caption)
-                Button(L("Применить выбор")) { if let applySelection { applySelection() } else { model.applyHiddenApplications() } }
-                    .disabled(model.visibilityBusy || model.inventoryState != .ready)
-                Button(L("Вернуть все значки")) { model.revealAll() }
-                Text(model.visibilityMessage).font(.caption)
-            }
-            menuSearchSection
-            Section(L("Диагностика")) {
-                Button(L("Сканировать значки…"), action: scan)
-                Button(L("Показать отчёт"), action: showReport)
+            } header: {
+                Label(L("Сворачиваемая группа в строке меню"), systemImage: "menubar.rectangle")
+            } footer: {
+                hint(L("Удерживая ⌘, перетащите значок левее NotchShelf — он попадёт в группу, которая сворачивается кликом по NotchShelf. Перетащите правее — значок вернётся. Правый клик по NotchShelf открывает его меню."))
             }
             Section {
-                Button(L("Выйти из Notch Shelf"), action: quit)
+                Button(action: scan) { Label(L("Проверить значки строки меню…"), systemImage: "waveform.path.ecg") }
+                Button(action: showReport) { Label(L("Показать отчёт"), systemImage: "doc.text.magnifyingglass") }
+            } header: {
+                Label(L("Диагностика"), systemImage: "stethoscope")
+            } footer: {
+                hint(L("Пригодится, если какой-то значок не прячется или не открывается из шторки."))
             }
+            Section {
+                Button(role: .destructive, action: quit) { Label(L("Выйти из Notch Shelf"), systemImage: "xmark.circle") }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    var body: some View {
+        NavigationSplitView {
+            List(SettingsPane.allCases, selection: $pane) { pane in
+                Label(pane.title, systemImage: pane.icon).tag(pane)
+            }
+            .navigationSplitViewColumnWidth(min: 170, ideal: 190, max: 240)
+            .toolbar(removing: .sidebarToggle)
+        } detail: {
+            Group {
+                switch pane {
+                case .shelf: shelfTab
+                case .appearance: appearanceTab
+                case .search: menuSearchTab
+                case .displays: displaysTab
+                case .general: generalTab
+                case .advanced: advancedTab
+                }
+            }
+            .navigationTitle(pane.title)
         }
         .onAppear { model.refreshLoginItem() }
         .onDisappear { stopRecording() }
@@ -620,8 +816,7 @@ struct SettingsView: View {
             model.refreshLoginItem()
             if model.inventoryState == .permissionRequired && AXIsProcessTrusted() { refreshInventory?() }
         }
-        .formStyle(.grouped)
-        .frame(minWidth: 500, minHeight: 420)
+        .frame(minWidth: 760, minHeight: 520)
         .alert(L("Не удалось применить изменение"), isPresented: Binding(
             get: { model.errorMessage != nil },
             set: { if !$0 { model.errorMessage = nil } })) {
@@ -629,6 +824,42 @@ struct SettingsView: View {
             } message: {
                 Text(model.errorMessage ?? "")
             }
+    }
+}
+
+/// Sections of the settings window, in sidebar order.
+enum SettingsPane: String, CaseIterable, Identifiable {
+    case shelf, appearance, search, displays, general, advanced
+    var id: Self { self }
+    var title: String {
+        switch self {
+        case .shelf: L("Шторка")
+        case .appearance: L("Вид")
+        case .search: L("Поиск")
+        case .displays: L("Дисплеи")
+        case .general: L("Основное")
+        case .advanced: L("Дополнительно")
+        }
+    }
+    var icon: String {
+        switch self {
+        case .shelf: "tray.full"
+        case .appearance: "paintbrush"
+        case .search: "magnifyingglass"
+        case .displays: "display.2"
+        case .general: "gearshape"
+        case .advanced: "wrench.and.screwdriver"
+        }
+    }
+}
+
+/// Icon of an installed application, or a generic app icon.
+private struct AppIconView: View {
+    let bundleID: String
+    var body: some View {
+        let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
+        let image = url.map { NSWorkspace.shared.icon(forFile: $0.path) } ?? NSWorkspace.shared.icon(for: .application)
+        Image(nsImage: image).resizable().interpolation(.high).frame(width: 22, height: 22)
     }
 }
 
