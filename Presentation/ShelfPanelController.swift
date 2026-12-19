@@ -582,7 +582,8 @@ private final class ShelfHoverView: NSView {
     }
 }
 
-/// The shelf: a rounded bubble of system glass with a soft shadow, inside a transparent window that
+/// The shelf: a rounded bubble of native glass (Liquid Glass, `NSGlassEffectView`, on macOS 26+; the
+/// `.popover` vibrancy material with a soft shadow before that), inside a transparent window that
 /// keeps its final size. Showing and hiding animate only the bubble layer's opacity and transform
 /// (scale from the top centre plus a short drop), on the render server, reversing from what is on screen.
 @MainActor
@@ -600,30 +601,49 @@ final class ShelfBubbleView: NSView {
     var bubbleRect: CGRect = .zero { didSet { layoutBubble() } }
 
     private let bubble = NSView()
-    private let glass = NSVisualEffectView()
+    /// `NSGlassEffectView` on macOS 26+, otherwise `NSVisualEffectView`; hosts `content`.
+    let glassView: NSView
     private var shown = true
     private var pointerInside = false
 
     override init(frame frameRect: NSRect) {
+        glassView = Self.makeGlass(content: content)
         super.init(frame: frameRect)
         wantsLayer = true
         layer?.backgroundColor = NSColor.clear.cgColor
         bubble.wantsLayer = true
         bubble.layer?.masksToBounds = false
-        bubble.layer?.shadowColor = NSColor.black.cgColor
-        bubble.layer?.shadowOpacity = 0.25
-        bubble.layer?.shadowRadius = 12
-        bubble.layer?.shadowOffset = CGSize(width: 0, height: -6)
+        // Liquid Glass draws its own edge and depth; only the fallback material needs a shadow.
+        if !(glassView is NSVisualEffectView) {
+            bubble.layer?.shadowOpacity = 0
+        } else {
+            bubble.layer?.shadowColor = NSColor.black.cgColor
+            bubble.layer?.shadowOpacity = 0.25
+            bubble.layer?.shadowRadius = 12
+            bubble.layer?.shadowOffset = CGSize(width: 0, height: -6)
+        }
+        addSubview(bubble)
+        bubble.addSubview(glassView)
+    }
+
+    private static func makeGlass(content: NSView) -> NSView {
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView()
+            glass.style = .regular
+            glass.cornerRadius = cornerRadius
+            glass.contentView = content
+            return glass
+        }
+        let glass = NSVisualEffectView()
         glass.material = .popover
         glass.blendingMode = .behindWindow
         glass.state = .active
         glass.wantsLayer = true
-        glass.layer?.cornerRadius = Self.cornerRadius
+        glass.layer?.cornerRadius = cornerRadius
         glass.layer?.cornerCurve = .continuous
         glass.layer?.masksToBounds = true
-        addSubview(bubble)
-        bubble.addSubview(glass)
         glass.addSubview(content)
+        return glass
     }
 
     @available(*, unavailable)
@@ -641,8 +661,8 @@ final class ShelfBubbleView: NSView {
 
     private func layoutBubble() {
         bubble.frame = bubbleRect
-        glass.frame = bubble.bounds
-        content.frame = glass.bounds
+        glassView.frame = bubble.bounds
+        content.frame = glassView.bounds
         bubble.layer?.shadowPath = CGPath(roundedRect: bubble.bounds, cornerWidth: Self.cornerRadius,
                                           cornerHeight: Self.cornerRadius, transform: nil)
         CATransaction.begin()
