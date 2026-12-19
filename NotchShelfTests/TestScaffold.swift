@@ -774,6 +774,19 @@ final class ShelfContourHoverTests: XCTestCase {
         XCTAssertTrue(view.containsShelfPoint(CGPoint(x: 62, y: 56)))
     }
 
+    func testBubbleUsesNativeLiquidGlassWhereAvailable() throws {
+        let view = ShelfBubbleView(frame: CGRect(x: 0, y: 0, width: 124, height: 120))
+        view.bubbleRect = CGRect(x: 24, y: 24, width: 76, height: 64)
+        if #available(macOS 26.0, *) {
+            let glass = try XCTUnwrap(view.glassView as? NSGlassEffectView)
+            XCTAssertTrue(glass.contentView === view.content, "content must be embedded in the glass")
+            XCTAssertEqual(glass.cornerRadius, ShelfBubbleView.cornerRadius)
+            XCTAssertEqual(glass.style, .regular)
+        } else {
+            XCTAssertTrue(view.glassView is NSVisualEffectView)
+        }
+    }
+
     func testHiddenBubbleIsNotHitAndShowsAgain() {
         let view = ShelfBubbleView(frame: CGRect(x: 0, y: 0, width: 124, height: 120))
         view.bubbleRect = CGRect(x: 24, y: 24, width: 76, height: 64)
