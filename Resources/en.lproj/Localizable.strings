@@ -112,7 +112,7 @@
 "Старый эксперимент разделителя. Клики по NS открывают и закрывают шторку; настройки доступны через шестерёнку." = "Legacy divider experiment. The NS menu provides settings and quit; the shelf opens by hovering over the notch.";
 "Тестовый разделитель %@" = "Test divider %@";
 "Удерживая Command, переместите │ левее NS, а сворачиваемые значки — левее │. Затем нажмите NS." = "Hold Command and move │ to the left of NS, with icons to collapse to the left of │. Then use the section control.";
-"Эксперимент разрешён только на проверяемой macOS 27.0.1." = "This experiment is limited to the tested macOS 27.0.1.";
+"Скрытие значков поддерживается только на macOS 27." = "Hiding icons is supported on macOS 27 only.";
 "Экспериментальная секция" = "Experimental Section";
 "Элемент недоступен: %@. Повторите сканирование." = "The item is unavailable: %@. Scan again.";
 "Элемент устарел. Повторите сканирование." = "The item is stale. Scan again.";

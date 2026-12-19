@@ -44,6 +44,13 @@ enum ShelfAnimationPolicy {
 
 /// Never exclude the manager or system applications from an experimental allow-list.
 enum NativeVisibilityPolicy {
+    /// The private hiding API was verified on macOS 27.0.1 and is used on every 27.x release: its classes
+    /// and selectors are checked at run time and every failure reveals the icons again. Other major
+    /// releases stay off until verified.
+    static func supportsHiding(on version: OperatingSystemVersion) -> Bool {
+        version.majorVersion == 27
+    }
+
     static func sectionBundleIDs(discovered: Set<String>, shelf: Set<String>, own: String) -> Set<String> {
         discovered.subtracting(shelf).filter { !$0.isEmpty && !$0.hasPrefix("com.apple.") && $0 != own }
     }

@@ -73,5 +73,23 @@ final class UserDefaultsVisibilityRecoveryStore: VisibilityRecoveryStore {
     func clear() { defaults.removeObject(forKey: key) }
 }
 
-// The native bridge and test doubles share the same visibility contract.
-extension NSHNativeVisibility: NativeVisibilityService {}
+/// The native bridge behind the macOS version gate; test doubles share the same contract.
+final class SystemNativeVisibility: NativeVisibilityService {
+    private let native = NSHNativeVisibility()
+    private let version: OperatingSystemVersion
+
+    init(version: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion) {
+        self.version = version
+    }
+
+    func hide(withAllowedBundleIDs bundleIDs: [String], completion: @escaping @Sendable (String?) -> Void) {
+        guard NativeVisibilityPolicy.supportsHiding(on: version) else {
+            native.restore()
+            completion(L("Скрытие значков поддерживается только на macOS 27."))
+            return
+        }
+        native.hide(withAllowedBundleIDs: bundleIDs, completion: completion)
+    }
+
+    func restore() { native.restore() }
+}
