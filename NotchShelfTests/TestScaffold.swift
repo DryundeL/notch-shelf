@@ -580,12 +580,39 @@ final class BubbleSizingTests: XCTestCase {
 }
 
 
+final class ShelfHoverExitPolicyTests: XCTestCase {
+    private let bridge = CGRect(x: 100, y: 900, width: 200, height: 8)
+    private let expanded = CGRect(x: 100, y: 800, width: 200, height: 108)
+
+    private func decide(_ p: CGPoint, opening: Bool = false, bubble: Bool = false, trigger: Bool = false) -> ShelfHoverExitPolicy.Decision {
+        ShelfHoverExitPolicy.decide(pointer: p, opening: opening, expanded: expanded, bridge: bridge,
+                                    insideBubble: bubble, insideTrigger: trigger)
+    }
+
+    func testPointerOnBridgeRechecksInsteadOfStayingOpenForever() {
+        XCTAssertEqual(decide(CGPoint(x: 150, y: 904)), .recheck)
+    }
+
+    func testPointerInBubbleOrTriggerKeepsOpen() {
+        XCTAssertEqual(decide(CGPoint(x: 150, y: 850), bubble: true), .keep)
+        XCTAssertEqual(decide(CGPoint(x: 150, y: 950), trigger: true), .keep)
+        XCTAssertEqual(decide(CGPoint(x: 150, y: 850), opening: true), .keep)
+    }
+
+    func testPointerElsewhereCloses() {
+        XCTAssertEqual(decide(CGPoint(x: 20, y: 850)), .close)
+        XCTAssertEqual(decide(CGPoint(x: 150, y: 850)), .close, "inside the frame but outside the visible bubble")
+    }
+}
+
 final class BubbleMenuBarBoundaryTests: XCTestCase {
     func testExternalBubbleStaysBelowActualMenuBarEvenWhenMarkerIsShorter() throws {
         let screen = CGRect(x: 0, y: 0, width: 1920, height: 1080)
         let layout = try XCTUnwrap(NotchShelfGeometry.layout(screen: screen, cutout: nil, itemCount: 4, menuBarHeight: 36))
         XCTAssertEqual(layout.body.maxY, screen.maxY - 36 - 8)
-        XCTAssertEqual(layout.bridge.maxY, screen.maxY - 36)
+        // The bridge reaches the 24 pt virtual-notch trigger, not just the taller menu bar.
+        XCTAssertEqual(layout.bridge.maxY, screen.maxY - 24)
+        XCTAssertEqual(layout.bridge.minY, layout.body.maxY)
     }
 }
 

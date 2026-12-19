@@ -89,7 +89,8 @@ enum NotchShelfGeometry {
         }
         let x = min(max(anchor.midX - bodyWidth / 2, screen.minX), screen.maxX - bodyWidth)
         let body = CGRect(x: x, y: top - gap - bodyHeight, width: bodyWidth, height: bodyHeight)
-        let bridge = CGRect(x: anchor.minX, y: body.maxY, width: anchor.width, height: gap)
+        // Up to the trigger itself: a menu bar taller than the anchor would otherwise leave an uncovered strip.
+        let bridge = CGRect(x: anchor.minX, y: body.maxY, width: anchor.width, height: max(gap, anchor.minY - body.maxY))
         return Layout(collapsed: anchor, body: body, bridge: bridge, expanded: body.union(bridge))
     }
 }
@@ -131,5 +132,19 @@ enum MenuBarDragPolicy {
         if after.midX < anchor.minX { return true }
         if after.midX > anchor.maxX { return false }
         return nil
+    }
+}
+
+/// What the shelf does when the hover-exit grace period ends. The bridge has no tracking area of its
+/// own, so a pointer resting on it is checked again instead of keeping the shelf open forever.
+enum ShelfHoverExitPolicy {
+    enum Decision: Equatable, Sendable { case keep, recheck, close }
+
+    static func decide(pointer: CGPoint, opening: Bool, expanded: CGRect?, bridge: CGRect?,
+                       insideBubble: Bool, insideTrigger: Bool) -> Decision {
+        if insideBubble || insideTrigger { return .keep }
+        if opening, expanded?.contains(pointer) == true { return .keep }
+        if bridge?.contains(pointer) == true { return .recheck }
+        return .close
     }
 }

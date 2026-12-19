@@ -118,14 +118,18 @@ final class ShelfPanelController: NSObject, NSWindowDelegate {
             do { try await Task.sleep(for: Self.hoverExitGrace) } catch { return }
             guard !Task.isCancelled, let self, self.openedByHover, !self.contextMenuActive else { return }
             let pointer = NSEvent.mouseLocation
-            if self.state.phase == .opening, self.expandedHoverFrame?.contains(pointer) == true { return }
-            if self.hoverBridge?.contains(pointer) == true { return }
+            var insideBubble = false
             if let window = self.panel, let background = window.contentView as? ShelfBubbleView {
-                let local = background.convert(window.convertPoint(fromScreen: pointer), from: nil)
-                if background.containsShelfPoint(local) { return }
+                insideBubble = background.containsShelfPoint(background.convert(window.convertPoint(fromScreen: pointer), from: nil))
             }
-            if self.hoverWindows.contains(where: { $0.frame.contains(pointer) }) { return }
-            self.close()
+            switch ShelfHoverExitPolicy.decide(pointer: pointer, opening: self.state.phase == .opening,
+                                               expanded: self.expandedHoverFrame, bridge: self.hoverBridge,
+                                               insideBubble: insideBubble,
+                                               insideTrigger: self.hoverWindows.contains { $0.frame.contains(pointer) }) {
+            case .keep: return
+            case .recheck: self.scheduleHoverClose()
+            case .close: self.close()
+            }
         }
     }
     private var items: [MenuBarScanner.Candidate] = []
@@ -608,8 +612,8 @@ final class ShelfBubbleView: NSView {
         bubble.layer?.masksToBounds = false
         bubble.layer?.shadowColor = NSColor.black.cgColor
         bubble.layer?.shadowOpacity = 0.25
-        bubble.layer?.shadowRadius = 18
-        bubble.layer?.shadowOffset = CGSize(width: 0, height: -4)
+        bubble.layer?.shadowRadius = 12
+        bubble.layer?.shadowOffset = CGSize(width: 0, height: -6)
         glass.material = .popover
         glass.blendingMode = .behindWindow
         glass.state = .active
