@@ -530,18 +530,27 @@ final class AttachedShelfGeometryTests: XCTestCase {
         let notch = CGRect(x: 650, y: 950, width: 212, height: 32)
         let layout = try XCTUnwrap(NotchShelfGeometry.layout(screen: screen, cutout: notch, itemCount: 7))
         XCTAssertEqual(layout.collapsed, notch)
-        XCTAssertEqual(layout.expanded.maxY, notch.maxY)
-        XCTAssertLessThan(layout.body.maxY, notch.minY)
-        XCTAssertEqual(layout.expanded.midX, notch.midX)
-        XCTAssertLessThanOrEqual(layout.collapsed.width, notch.width)
-        XCTAssertTrue(screen.contains(layout.expanded))
+        XCTAssertEqual(layout.body.maxY, notch.minY - NotchShelfGeometry.gap)
+        XCTAssertEqual(NotchShelfGeometry.gap, 8)
+        XCTAssertEqual(layout.body.midX, notch.midX)
+        XCTAssertTrue(screen.contains(layout.body))
+    }
+    func testBridgeSpansGapUnderTrigger() throws {
+        let screen = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let notch = CGRect(x: 650, y: 950, width: 212, height: 32)
+        let layout = try XCTUnwrap(NotchShelfGeometry.layout(screen: screen, cutout: notch, itemCount: 3))
+        XCTAssertEqual(layout.bridge.minY, layout.body.maxY)
+        XCTAssertEqual(layout.bridge.maxY, notch.minY)
+        XCTAssertEqual(layout.bridge.width, notch.width)
+        XCTAssertEqual(layout.bridge.midX, notch.midX)
+        XCTAssertEqual(layout.expanded, layout.body.union(layout.bridge))
     }
     func testVirtualShapeOnExternalMonitorAndInvalidScreen() throws {
         let screen = CGRect(x: -1920, y: -300, width: 1920, height: 1080)
         let layout = try XCTUnwrap(NotchShelfGeometry.layout(screen: screen, cutout: nil, itemCount: 30))
         XCTAssertLessThanOrEqual(layout.collapsed.width, 180)
         XCTAssertLessThan(layout.body.maxY, screen.maxY - 24)
-        XCTAssertTrue(screen.contains(layout.expanded))
+        XCTAssertTrue(screen.contains(layout.body))
         XCTAssertNil(NotchShelfGeometry.layout(screen: .zero, cutout: nil, itemCount: 1))
     }
 }
@@ -555,7 +564,7 @@ final class BubbleSizingTests: XCTestCase {
         let seven = try XCTUnwrap(NotchShelfGeometry.layout(screen: screen, cutout: notch, itemCount: 7))
         XCTAssertEqual(one.body.width, 76)
         XCTAssertLessThan(one.body.width, six.body.width)
-        XCTAssertGreaterThan(seven.expanded.height, six.expanded.height)
+        XCTAssertGreaterThan(seven.body.height, six.body.height)
         XCTAssertLessThan(seven.body.maxY, notch.minY)
         let width = seven.body.width - 32
         let frames = BubbleIconGrid.frames(itemCount: 7, width: width)
@@ -571,71 +580,43 @@ final class BubbleSizingTests: XCTestCase {
 }
 
 
+final class ShelfHoverExitPolicyTests: XCTestCase {
+    private let bridge = CGRect(x: 100, y: 900, width: 200, height: 8)
+    private let expanded = CGRect(x: 100, y: 800, width: 200, height: 108)
+
+    private func decide(_ p: CGPoint, opening: Bool = false, bubble: Bool = false, trigger: Bool = false) -> ShelfHoverExitPolicy.Decision {
+        ShelfHoverExitPolicy.decide(pointer: p, opening: opening, expanded: expanded, bridge: bridge,
+                                    insideBubble: bubble, insideTrigger: trigger)
+    }
+
+    func testPointerOnBridgeRechecksInsteadOfStayingOpenForever() {
+        XCTAssertEqual(decide(CGPoint(x: 150, y: 904)), .recheck)
+    }
+
+    func testPointerInBubbleOrTriggerKeepsOpen() {
+        XCTAssertEqual(decide(CGPoint(x: 150, y: 850), bubble: true), .keep)
+        XCTAssertEqual(decide(CGPoint(x: 150, y: 950), trigger: true), .keep)
+        XCTAssertEqual(decide(CGPoint(x: 150, y: 850), opening: true), .keep)
+    }
+
+    func testPointerElsewhereCloses() {
+        XCTAssertEqual(decide(CGPoint(x: 20, y: 850)), .close)
+        XCTAssertEqual(decide(CGPoint(x: 150, y: 850)), .close, "inside the frame but outside the visible bubble")
+    }
+}
+
 final class BubbleMenuBarBoundaryTests: XCTestCase {
     func testExternalBubbleStaysBelowActualMenuBarEvenWhenMarkerIsShorter() throws {
         let screen = CGRect(x: 0, y: 0, width: 1920, height: 1080)
         let layout = try XCTUnwrap(NotchShelfGeometry.layout(screen: screen, cutout: nil, itemCount: 4, menuBarHeight: 36))
-        XCTAssertEqual(layout.body.maxY, screen.maxY - 36 - 12)
-        XCTAssertEqual(layout.expanded.maxY, screen.maxY)
+        XCTAssertEqual(layout.body.maxY, screen.maxY - 36 - 8)
+        // The bridge reaches the 24 pt virtual-notch trigger, not just the taller menu bar.
+        XCTAssertEqual(layout.bridge.maxY, screen.maxY - 24)
+        XCTAssertEqual(layout.bridge.minY, layout.body.maxY)
     }
 }
 
 
-final class NotchMorphShapeTests: XCTestCase {
-    private func path(_ progress: CGFloat, bodyWidth: CGFloat = 296) -> CGPath {
-        NotchMorphShape.path(centerX: 148, top: 124, neckWidth: 212, neckHeight: 32,
-                             bodyWidth: bodyWidth, bodyHeight: 80, progress: progress)
-    }
-
-    func testOpenShapeKeepsNeckInsideMenuBarAndConnectsToBody() {
-        let open = path(1)
-        XCTAssertTrue(open.contains(CGPoint(x: 148, y: 120)))
-        XCTAssertFalse(open.contains(CGPoint(x: 10, y: 120)))
-        XCTAssertTrue(open.contains(CGPoint(x: 10, y: 40)))
-        for y in stride(from: 1, through: 123, by: 1) {
-            XCTAssertTrue(open.contains(CGPoint(x: 148, y: y)))
-        }
-        XCTAssertEqual(open.boundingBox.minY, 0, accuracy: 0.001)
-        XCTAssertEqual(open.boundingBox.width, 296, accuracy: 0.001)
-    }
-
-    func testClosedShapeIsExactlyTheCameraHousing() {
-        let closed = path(0)
-        XCTAssertEqual(closed.boundingBox, CGRect(x: 42, y: 92, width: 212, height: 32))
-        // Rounded lower corners like the physical notch.
-        XCTAssertFalse(closed.contains(CGPoint(x: 42.5, y: 92.5)))
-        XCTAssertTrue(closed.contains(CGPoint(x: 148, y: 93)))
-    }
-
-    /// Core Animation interpolates `path` only between paths with identical element structure.
-    func testEveryProgressHasTheSameElementStructure() {
-        func kinds(_ path: CGPath) -> [CGPathElementType] {
-            var result: [CGPathElementType] = []
-            path.applyWithBlock { result.append($0.pointee.type) }
-            return result
-        }
-        let reference = kinds(path(0))
-        XCTAssertFalse(reference.isEmpty)
-        for progress in stride(from: 0.0, through: 1.0, by: 0.05) {
-            XCTAssertEqual(kinds(path(progress)), reference)
-            XCTAssertEqual(kinds(path(progress, bodyWidth: 76)), reference)
-        }
-        XCTAssertEqual(kinds(path(-3)), reference)
-        XCTAssertEqual(kinds(path(7)), reference)
-    }
-
-    func testGrowthIsMonotonicAndInvalidInputIsEmpty() {
-        var previous = path(0).boundingBox
-        for progress in stride(from: 0.1, through: 1.0, by: 0.1) {
-            let box = path(progress).boundingBox
-            XCTAssertLessThanOrEqual(box.minY, previous.minY + 0.001)
-            XCTAssertGreaterThanOrEqual(box.width, previous.width - 0.001)
-            previous = box
-        }
-        XCTAssertTrue(NotchMorphShape.path(centerX: .nan, top: 10, neckWidth: 10, neckHeight: 10,
-                                           bodyWidth: 10, bodyHeight: 10, progress: 1).isEmpty)
-    }
-}
 
 @MainActor
 final class ResourceStatusIconTests: XCTestCase {
@@ -762,18 +743,14 @@ final class CompleteApplicationInventoryTests: XCTestCase {
 
 @MainActor
 final class ShelfContourHoverTests: XCTestCase {
-    func testMovingIntoTransparentSideLeavesBubbleBeforeLeavingWindowFrame() throws {
-        let view = ShelfHoverEffectView(frame: CGRect(x: 0, y: 0, width: 212, height: 108))
-        view.wantsLayer = true
-        view.neckWidth = 212
-        view.neckHeight = 32
-        view.bodyHeight = 64
-        view.bodyWidth = 76
+    func testMovingIntoTransparentPaddingLeavesBubbleBeforeLeavingWindowFrame() throws {
+        let view = ShelfBubbleView(frame: CGRect(x: 0, y: 0, width: 124, height: 120))
+        view.bubbleRect = CGRect(x: 24, y: 24, width: 76, height: 64)
         var entered = 0
         var exited = 0
         view.onEnter = { entered += 1 }
         view.onExit = { exited += 1 }
-        for point in [CGPoint(x: 106, y: 30), CGPoint(x: 15, y: 30), CGPoint(x: 10, y: 30), CGPoint(x: 106, y: 30)] {
+        for point in [CGPoint(x: 62, y: 56), CGPoint(x: 20, y: 56), CGPoint(x: 10, y: 56), CGPoint(x: 62, y: 56)] {
             let event = try XCTUnwrap(NSEvent.mouseEvent(with: .mouseMoved, location: point,
                 modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
                 eventNumber: 0, clickCount: 0, pressure: 0))
@@ -781,8 +758,18 @@ final class ShelfContourHoverTests: XCTestCase {
         }
         XCTAssertEqual(entered, 2)
         XCTAssertEqual(exited, 1)
-        XCTAssertFalse(view.containsShelfPoint(CGPoint(x: 15, y: 30)))
-        XCTAssertTrue(view.containsShelfPoint(CGPoint(x: 106, y: 30)))
+        XCTAssertFalse(view.containsShelfPoint(CGPoint(x: 20, y: 56)), "shadow padding is click-through")
+        XCTAssertFalse(view.containsShelfPoint(CGPoint(x: 25, y: 87)), "outside the rounded corner")
+        XCTAssertTrue(view.containsShelfPoint(CGPoint(x: 62, y: 56)))
+    }
+
+    func testHiddenBubbleIsNotHitAndShowsAgain() {
+        let view = ShelfBubbleView(frame: CGRect(x: 0, y: 0, width: 124, height: 120))
+        view.bubbleRect = CGRect(x: 24, y: 24, width: 76, height: 64)
+        view.setShown(false)
+        XCTAssertFalse(view.containsShelfPoint(CGPoint(x: 62, y: 56)))
+        view.setShown(true)
+        XCTAssertTrue(view.containsShelfPoint(CGPoint(x: 62, y: 56)))
     }
 }
 
