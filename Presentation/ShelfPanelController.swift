@@ -17,6 +17,7 @@ final class ShelfPanelController: NSObject, NSWindowDelegate {
     /// Invisible strip over the gap between the notch trigger and the bubble: the pointer counts as inside.
     private var hoverBridge: CGRect?
     private weak var contentContainer: NSView?
+    private weak var bubbleView: ShelfBubbleView?
     /// Room around the bubble for its shadow and the spring overshoot, so neither is clipped by the window edge.
     private static let shadowPadding: CGFloat = 24
     /// Hysteresis for pointer exit: crossing the seam between trigger and panel must not collapse the shelf.
@@ -119,7 +120,7 @@ final class ShelfPanelController: NSObject, NSWindowDelegate {
             guard !Task.isCancelled, let self, self.openedByHover, !self.contextMenuActive else { return }
             let pointer = NSEvent.mouseLocation
             var insideBubble = false
-            if let window = self.panel, let background = window.contentView as? ShelfBubbleView {
+            if let window = self.panel, let background = self.bubbleView {
                 insideBubble = background.containsShelfPoint(background.convert(window.convertPoint(fromScreen: pointer), from: nil))
             }
             switch ShelfHoverExitPolicy.decide(pointer: pointer, opening: self.state.phase == .opening,
@@ -310,26 +311,27 @@ final class ShelfPanelController: NSObject, NSWindowDelegate {
         dismissArmed = false
         let duration = ShelfAnimationPolicy.duration(settings: settings,
             reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
-        let pad = Self.shadowPadding
-        // The window keeps its final size; only the bubble's layer animates. The top margin is the gap,
-        // so the bubble's drop-in offset stays inside the window.
-        let frame = CGRect(x: layout.body.minX - pad, y: layout.body.minY - pad,
+        let windowGlass = bubbleView?.usesWindowGlass == true
+        let pad = windowGlass ? 0 : Self.shadowPadding
+        // The window keeps its final size. Fallback material: only the bubble's layer animates, and the top margin
+        // is the gap, so the drop-in offset stays inside the window. Window glass: the window is the bubble and fades.
+        let frame = windowGlass ? layout.body : CGRect(x: layout.body.minX - pad, y: layout.body.minY - pad,
                            width: layout.body.width + pad * 2, height: layout.body.height + pad + NotchShelfGeometry.gap)
         // Reverse a running close in place; otherwise start hidden above the final position.
         let continuing = duration > 0 && window.isVisible && window.frame == frame
         if !continuing { window.setFrame(frame, display: false) }
         window.ignoresMouseEvents = false
-        if let background = window.contentView as? ShelfBubbleView {
+        if let background = bubbleView {
+            background.glassOpacity = ShelfAnimationPolicy.glassOpacity(transparencyPercent: settings.bubbleTransparencyPercent)
             background.bubbleRect = CGRect(x: pad, y: pad, width: layout.body.width, height: layout.body.height)
             if !continuing { background.setShown(duration <= 0) }
         }
         layoutPanelContent(bubbleSize: layout.body.size)
-        window.alphaValue = 1
         if hover { window.orderFrontRegardless() } else { window.makeKeyAndOrderFront(nil) }
         if !hover { NSApplication.shared.activate(ignoringOtherApps: true) }
         if isSearching, let searchView { window.makeFirstResponder(searchView.initialFirstResponder) }
         if hover { NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now) }
-        if duration > 0, let background = window.contentView as? ShelfBubbleView {
+        if duration > 0, let background = bubbleView {
             background.animate(shown: true, duration: duration) { [weak self] in
                 guard let self, self.transitionID == currentTransition else { return }
                 self.state.finishOpening()
@@ -364,6 +366,9 @@ final class ShelfPanelController: NSObject, NSWindowDelegate {
         background.onEnter = { [weak self] in self?.hoverCloseTask?.cancel() }
         background.onExit = { [weak self] in self?.scheduleHoverClose() }
         window.contentView = background
+        // Liquid Glass in a borderless window that is not movable can keep a stale backdrop (macOS 26.2+).
+        window.isMovable = background.usesWindowGlass
+        bubbleView = background
         let container = NSView()
         background.content.addSubview(container)
         contentContainer = container
@@ -464,8 +469,7 @@ final class ShelfPanelController: NSObject, NSWindowDelegate {
         let settings = hoverSettings?() ?? .defaults
         let duration = animated ? min(0.15, ShelfAnimationPolicy.duration(settings: settings,
             reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)) : 0
-        if duration > 0, let window = panel, window.isVisible,
-           let background = window.contentView as? ShelfBubbleView {
+        if duration > 0, let window = panel, window.isVisible, let background = bubbleView {
             // While closing, let the pointer reach the notch trigger underneath: re-hover reverses the close.
             window.ignoresMouseEvents = true
             background.animate(shown: false, duration: duration) { [weak self] in
@@ -584,7 +588,7 @@ private final class ShelfHoverView: NSView {
 
 /// The shelf: a rounded bubble of native glass (Liquid Glass, `NSGlassEffectView`, on macOS 26+; the
 /// `.popover` vibrancy material with a soft shadow before that), inside a transparent window that
-/// keeps its final size. Showing and hiding animate only the bubble layer's opacity and transform
+/// keeps its final size. Showing and hiding animate the window's alpha and the bubble layer's transform
 /// (scale from the top centre plus a short drop), on the render server, reversing from what is on screen.
 @MainActor
 final class ShelfBubbleView: NSView {
@@ -601,39 +605,48 @@ final class ShelfBubbleView: NSView {
     var bubbleRect: CGRect = .zero { didSet { layoutBubble() } }
 
     private let bubble = NSView()
-    /// `NSGlassEffectView` on macOS 26+, otherwise `NSVisualEffectView`; hosts `content`.
-    let glassView: NSView
+    /// macOS 26+: Liquid Glass fills this view (the window is exactly the bubble and only fades), with `content`
+    /// as a sibling above it, so the glass alone can be made more transparent (`glassOpacity`).
+    let usesWindowGlass: Bool
+    /// The Liquid Glass background on macOS 26+.
+    let liquidGlass: NSView?
+    var glassOpacity: CGFloat = 1 { didSet { liquidGlass?.alphaValue = glassOpacity } }
+    /// Before macOS 26: the `.popover` material inside this view, hosting `content`.
+    private let fallbackGlass: NSVisualEffectView?
     private var shown = true
     private var pointerInside = false
 
     override init(frame frameRect: NSRect) {
-        glassView = Self.makeGlass(content: content)
+        if #available(macOS 26.0, *) { usesWindowGlass = true } else { usesWindowGlass = false }
+        fallbackGlass = usesWindowGlass ? nil : Self.makeFallbackGlass(content: content)
+        liquidGlass = usesWindowGlass ? Self.makeLiquidGlass() : nil
         super.init(frame: frameRect)
         wantsLayer = true
         layer?.backgroundColor = NSColor.clear.cgColor
-        bubble.wantsLayer = true
-        bubble.layer?.masksToBounds = false
-        // Liquid Glass draws its own edge and depth; only the fallback material needs a shadow.
-        if !(glassView is NSVisualEffectView) {
-            bubble.layer?.shadowOpacity = 0
-        } else {
+        if let fallbackGlass {
+            bubble.wantsLayer = true
+            bubble.layer?.masksToBounds = false
             bubble.layer?.shadowColor = NSColor.black.cgColor
             bubble.layer?.shadowOpacity = 0.25
             bubble.layer?.shadowRadius = 12
             bubble.layer?.shadowOffset = CGSize(width: 0, height: -6)
+            addSubview(bubble)
+            bubble.addSubview(fallbackGlass)
+        } else {
+            if let liquidGlass { addSubview(liquidGlass) }
+            addSubview(content)
         }
-        addSubview(bubble)
-        bubble.addSubview(glassView)
     }
 
-    private static func makeGlass(content: NSView) -> NSView {
-        if #available(macOS 26.0, *) {
-            let glass = NSGlassEffectView()
-            glass.style = .regular
-            glass.cornerRadius = cornerRadius
-            glass.contentView = content
-            return glass
-        }
+    private static func makeLiquidGlass() -> NSView? {
+        guard #available(macOS 26.0, *) else { return nil }
+        let glass = NSGlassEffectView()
+        glass.style = .regular
+        glass.cornerRadius = cornerRadius
+        return glass
+    }
+
+    private static func makeFallbackGlass(content: NSView) -> NSVisualEffectView {
         let glass = NSVisualEffectView()
         glass.material = .popover
         glass.blendingMode = .behindWindow
@@ -660,9 +673,15 @@ final class ShelfBubbleView: NSView {
     }
 
     private func layoutBubble() {
+        guard let fallbackGlass else {
+            liquidGlass?.frame = bubbleRect
+            content.frame = bubbleRect
+            updateTrackingAreas()
+            return
+        }
         bubble.frame = bubbleRect
-        glassView.frame = bubble.bounds
-        content.frame = glassView.bounds
+        fallbackGlass.frame = bubble.bounds
+        content.frame = fallbackGlass.bounds
         bubble.layer?.shadowPath = CGPath(roundedRect: bubble.bounds, cornerWidth: Self.cornerRadius,
                                           cornerHeight: Self.cornerRadius, transform: nil)
         CATransaction.begin()
@@ -687,11 +706,11 @@ final class ShelfBubbleView: NSView {
     /// Jumps to the shown or hidden state without animation (before the first frame is displayed).
     func setShown(_ value: Bool) {
         shown = value
-        guard let layer = bubble.layer else { return }
+        window?.alphaValue = value ? 1 : 0
+        guard fallbackGlass != nil, let layer = bubble.layer else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         layer.removeAnimation(forKey: Self.animationKey)
-        layer.opacity = value ? 1 : 0
         layer.transform = targetTransform(shown: value)
         CATransaction.commit()
     }
@@ -700,9 +719,18 @@ final class ShelfBubbleView: NSView {
     /// damped spring; hiding is a short ease-in. `completion` also runs when a newer transition replaces this one:
     /// callers check their own generation.
     func animate(shown value: Bool, duration: TimeInterval, completion: (@MainActor () -> Void)? = nil) {
-        guard let layer = bubble.layer, duration > 0 else { setShown(value); completion?(); return }
+        guard duration > 0 else { setShown(value); completion?(); return }
+        guard fallbackGlass != nil, let layer = bubble.layer else {
+            // Window glass: the whole window fades; animator alpha reverses from its current value.
+            shown = value
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = duration
+                context.timingFunction = CAMediaTimingFunction(name: value ? .easeOut : .easeIn)
+                window?.animator().alphaValue = value ? 1 : 0
+            }, completionHandler: { MainActor.assumeIsolated { completion?() } })
+            return
+        }
         let presentation = layer.presentation()
-        let fromOpacity = presentation?.opacity ?? layer.opacity
         let fromTransform = presentation?.transform ?? layer.transform
         shown = value
         let toTransform = targetTransform(shown: value)
@@ -712,37 +740,35 @@ final class ShelfBubbleView: NSView {
             CATransaction.setCompletionBlock { MainActor.assumeIsolated { completion() } }
         }
         layer.removeAnimation(forKey: Self.animationKey)
-        layer.opacity = value ? 1 : 0
         layer.transform = toTransform
-        let opacity = CABasicAnimation(keyPath: "opacity")
-        opacity.fromValue = fromOpacity
-        opacity.toValue = layer.opacity
         let transform: CABasicAnimation
         if value {
-            let spring = CASpringAnimation(perceptualDuration: duration, bounce: 0.1)
-            transform = spring
-            opacity.duration = duration
-            opacity.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            transform = CASpringAnimation(perceptualDuration: duration, bounce: 0.1)
         } else {
             transform = CABasicAnimation()
             transform.timingFunction = CAMediaTimingFunction(name: .easeIn)
-            opacity.timingFunction = CAMediaTimingFunction(name: .easeIn)
         }
         transform.keyPath = "transform"
         transform.fromValue = NSValue(caTransform3D: fromTransform)
         transform.toValue = NSValue(caTransform3D: toTransform)
         let group = CAAnimationGroup()
-        group.animations = [opacity, transform]
+        group.animations = [transform]
         if let spring = transform as? CASpringAnimation {
             spring.duration = spring.settlingDuration
             group.duration = max(spring.duration, duration)
         } else {
             transform.duration = duration
-            opacity.duration = duration
             group.duration = duration
         }
         layer.add(group, forKey: Self.animationKey)
         CATransaction.commit()
+        // Fade the whole window, not a layer above the glass: group opacity on an ancestor makes Liquid Glass
+        // render offscreen, flat and opaque. Window alpha is applied by the compositor after the glass.
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = duration
+            context.timingFunction = CAMediaTimingFunction(name: value ? .easeOut : .easeIn)
+            window?.animator().alphaValue = value ? 1 : 0
+        }
     }
 
     override func updateTrackingAreas() {

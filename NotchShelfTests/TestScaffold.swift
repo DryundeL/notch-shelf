@@ -798,12 +798,20 @@ final class ShelfContourHoverTests: XCTestCase {
         let view = ShelfBubbleView(frame: CGRect(x: 0, y: 0, width: 124, height: 120))
         view.bubbleRect = CGRect(x: 24, y: 24, width: 76, height: 64)
         if #available(macOS 26.0, *) {
-            let glass = try XCTUnwrap(view.glassView as? NSGlassEffectView)
-            XCTAssertTrue(glass.contentView === view.content, "content must be embedded in the glass")
+            // Glass fills the bubble with the content above it as a sibling: only the glass becomes transparent.
+            XCTAssertTrue(view.usesWindowGlass)
+            let glass = try XCTUnwrap(view.liquidGlass as? NSGlassEffectView)
+            XCTAssertTrue(glass.superview === view && view.content.superview === view)
+            XCTAssertGreaterThan(try XCTUnwrap(view.subviews.firstIndex(of: view.content)), try XCTUnwrap(view.subviews.firstIndex(of: glass)))
+            XCTAssertEqual(glass.frame, view.bubbleRect)
             XCTAssertEqual(glass.cornerRadius, ShelfBubbleView.cornerRadius)
             XCTAssertEqual(glass.style, .regular)
+            view.glassOpacity = 0.6
+            XCTAssertEqual(glass.alphaValue, 0.6, accuracy: 0.0001)
+            XCTAssertEqual(view.content.alphaValue, 1)
         } else {
-            XCTAssertTrue(view.glassView is NSVisualEffectView)
+            XCTAssertFalse(view.usesWindowGlass)
+            XCTAssertNil(view.liquidGlass)
         }
     }
 
