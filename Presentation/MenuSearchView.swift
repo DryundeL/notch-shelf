@@ -65,7 +65,7 @@ final class MenuSearchView: NSView, NSTextFieldDelegate {
         addSubview(scroll)
 
         messageLabel.font = .systemFont(ofSize: 11)
-        messageLabel.textColor = .white.withAlphaComponent(0.7)
+        messageLabel.textColor = .secondaryLabelColor
         addSubview(messageLabel)
 
         accessibilityButton.title = L("Открыть настройки Accessibility")
@@ -152,7 +152,7 @@ final class MenuSearchView: NSView, NSTextFieldDelegate {
         if !unindexed.isEmpty {
             let header = NSTextField(labelWithString: L("Ещё не изучено"))
             header.font = .systemFont(ofSize: 10, weight: .semibold)
-            header.textColor = .white.withAlphaComponent(0.55)
+            header.textColor = .tertiaryLabelColor
             document.addSubview(header)
             for candidate in unindexed {
                 let row = MenuSearchUnindexedRow(name: appNames[candidate.bundleID] ?? candidate.bundleID)
@@ -320,9 +320,17 @@ private final class MenuSearchRowView: NSView {
     }
 
     private func updateAppearance() {
-        label.textColor = enabled ? .white : .white.withAlphaComponent(0.35)
-        layer?.backgroundColor = isSelected ? NSColor.white.withAlphaComponent(0.18).cgColor : NSColor.clear.cgColor
+        label.textColor = !enabled ? .tertiaryLabelColor : isSelected ? .alternateSelectedControlTextColor : .labelColor
+        // A layer colour is resolved once: resolve it in this view's appearance and again when that changes.
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = isSelected ? NSColor.selectedContentBackgroundColor.cgColor : NSColor.clear.cgColor
+        }
         setAccessibilitySelected(isSelected)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateAppearance()
     }
 
     override func mouseDown(with event: NSEvent) {}
@@ -351,7 +359,7 @@ private final class MenuSearchUnindexedRow: NSView {
         button = NSButton(title: L("Открыть меню"), target: nil, action: nil)
         super.init(frame: .zero)
         label.font = .systemFont(ofSize: 12)
-        label.textColor = .white.withAlphaComponent(0.7)
+        label.textColor = .secondaryLabelColor
         label.lineBreakMode = .byTruncatingTail
         button.bezelStyle = .rounded
         button.controlSize = .small

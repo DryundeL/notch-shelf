@@ -14,13 +14,13 @@ final class ShelfPanelController: NSObject, NSWindowDelegate {
     private var state = ShelfState()
     private var transitionID = UUID()
     private var expandedHoverFrame: CGRect?
+    /// Invisible strip over the gap between the notch trigger and the bubble: the pointer counts as inside.
+    private var hoverBridge: CGRect?
     private weak var contentContainer: NSView?
-    /// Room around the final silhouette for the spring overshoot, so it is never clipped by the window edge.
-    private static let overshootPadding: CGFloat = 16
+    /// Room around the bubble for its shadow and the spring overshoot, so neither is clipped by the window edge.
+    private static let shadowPadding: CGFloat = 24
     /// Hysteresis for pointer exit: crossing the seam between trigger and panel must not collapse the shelf.
     private static let hoverExitGrace: Duration = .milliseconds(120)
-    private var contentTopInset: CGFloat = 36
-    private var bodyWidth: CGFloat = 180
     private var localMonitor: Any?
     private var globalMonitor: Any?
     private weak var anchorButton: NSStatusBarButton?
@@ -119,7 +119,8 @@ final class ShelfPanelController: NSObject, NSWindowDelegate {
             guard !Task.isCancelled, let self, self.openedByHover, !self.contextMenuActive else { return }
             let pointer = NSEvent.mouseLocation
             if self.state.phase == .opening, self.expandedHoverFrame?.contains(pointer) == true { return }
-            if let window = self.panel, let background = window.contentView as? ShelfHoverEffectView {
+            if self.hoverBridge?.contains(pointer) == true { return }
+            if let window = self.panel, let background = window.contentView as? ShelfBubbleView {
                 let local = background.convert(window.convertPoint(fromScreen: pointer), from: nil)
                 if background.containsShelfPoint(local) { return }
             }
@@ -158,8 +159,8 @@ final class ShelfPanelController: NSObject, NSWindowDelegate {
             button.title = String((application?.localizedName ?? item.bundleID).prefix(4))
             button.font = .systemFont(ofSize: 10, weight: .medium)
             button.attributedTitle = NSAttributedString(string: button.title, attributes: [
-                .foregroundColor: NSColor.white, .font: NSFont.systemFont(ofSize: 10, weight: .medium)])
-            button.contentTintColor = .white
+                .foregroundColor: NSColor.labelColor, .font: NSFont.systemFont(ofSize: 10, weight: .medium)])
+            button.contentTintColor = .labelColor
             if application?.bundleIdentifier == item.bundleID, let url = application?.bundleURL,
                let image = resourceIcons.image(bundleID: item.bundleID, bundleURL: url) {
                 button.image = image
@@ -294,8 +295,7 @@ final class ShelfPanelController: NSObject, NSWindowDelegate {
         state.cancel()
         state.requestOpen()
         expandedHoverFrame = layout.expanded
-        contentTopInset = layout.contentTopInset
-        bodyWidth = layout.body.width
+        hoverBridge = layout.bridge
         let window = panel ?? makePanel()
         panel = window
         if isSearching, let searchView, let container = contentContainer {
@@ -306,31 +306,27 @@ final class ShelfPanelController: NSObject, NSWindowDelegate {
         dismissArmed = false
         let duration = ShelfAnimationPolicy.duration(settings: settings,
             reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
-        let pad = Self.overshootPadding
-        let frame = CGRect(x: layout.expanded.minX - pad, y: layout.expanded.minY - pad,
-                           width: layout.expanded.width + pad * 2, height: layout.expanded.height + pad)
-        // Reverse a running close in place; otherwise start from the camera housing.
+        let pad = Self.shadowPadding
+        // The window keeps its final size; only the bubble's layer animates. The top margin is the gap,
+        // so the bubble's drop-in offset stays inside the window.
+        let frame = CGRect(x: layout.body.minX - pad, y: layout.body.minY - pad,
+                           width: layout.body.width + pad * 2, height: layout.body.height + pad + NotchShelfGeometry.gap)
+        // Reverse a running close in place; otherwise start hidden above the final position.
         let continuing = duration > 0 && window.isVisible && window.frame == frame
         if !continuing { window.setFrame(frame, display: false) }
         window.ignoresMouseEvents = false
-        if let background = window.contentView as? ShelfHoverEffectView {
-            background.neckWidth = layout.neckWidth
-            background.neckHeight = layout.neckHeight
-            background.bodyWidth = layout.body.width
-            background.bodyHeight = layout.body.height
-            if !continuing { background.setProgress(duration > 0 ? 0 : 1) }
+        if let background = window.contentView as? ShelfBubbleView {
+            background.bubbleRect = CGRect(x: pad, y: pad, width: layout.body.width, height: layout.body.height)
+            if !continuing { background.setShown(duration <= 0) }
         }
-        layoutPanelContent(size: frame.size)
-        if !continuing { contentContainer?.alphaValue = duration > 0 ? 0 : 1 }
+        layoutPanelContent(bubbleSize: layout.body.size)
         window.alphaValue = 1
         if hover { window.orderFrontRegardless() } else { window.makeKeyAndOrderFront(nil) }
         if !hover { NSApplication.shared.activate(ignoringOtherApps: true) }
         if isSearching, let searchView { window.makeFirstResponder(searchView.initialFirstResponder) }
         if hover { NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now) }
-        if duration > 0, let background = window.contentView as? ShelfHoverEffectView {
-            // Icons appear once the silhouette has mostly formed, like system notch transitions.
-            fadeContent(to: 1, duration: duration, delay: duration * 0.35)
-            background.morph(to: 1, duration: duration + 0.12) { [weak self] in
+        if duration > 0, let background = window.contentView as? ShelfBubbleView {
+            background.animate(shown: true, duration: duration) { [weak self] in
                 guard let self, self.transitionID == currentTransition else { return }
                 self.state.finishOpening()
                 self.scheduleHoverClose()
@@ -360,16 +356,12 @@ final class ShelfPanelController: NSObject, NSWindowDelegate {
         window.hidesOnDeactivate = false
         window.acceptsMouseMovedEvents = true
         window.delegate = self
-        let background = ShelfHoverEffectView()
+        let background = ShelfBubbleView()
         background.onEnter = { [weak self] in self?.hoverCloseTask?.cancel() }
         background.onExit = { [weak self] in self?.scheduleHoverClose() }
-        background.wantsLayer = true
-        background.layer?.backgroundColor = NSColor.black.cgColor
-        background.layer?.masksToBounds = true
         window.contentView = background
         let container = NSView()
-        container.wantsLayer = true
-        background.addSubview(container)
+        background.content.addSubview(container)
         contentContainer = container
         let itemScroll = NSScrollView()
         itemScroll.drawsBackground = false
@@ -383,39 +375,23 @@ final class ShelfPanelController: NSObject, NSWindowDelegate {
         itemsDocument = document
         let status = NSTextField(labelWithString: "")
         status.font = .systemFont(ofSize: 10)
-        status.textColor = .white.withAlphaComponent(0.7)
+        status.textColor = .secondaryLabelColor
         status.lineBreakMode = .byTruncatingTail
         container.addSubview(status)
         actionStatusLabel = status
         return window
     }
 
-    /// `size` is the padded window size; the body's bottom edge sits `overshootPadding` above the window bottom.
-    private func layoutPanelContent(size: CGSize) {
-        let pad = Self.overshootPadding
-        let x = (size.width - bodyWidth) / 2 + 16
-        let width = max(44, bodyWidth - 32)
+    /// Lays content out in the bubble's own coordinates (the content view moves and scales with the bubble).
+    private func layoutPanelContent(bubbleSize size: CGSize) {
+        let width = max(44, size.width - 32)
         contentContainer?.frame = CGRect(origin: .zero, size: size)
-        itemsScroll?.frame = CGRect(x: x, y: pad + 16, width: width, height: max(44, size.height - pad - contentTopInset - 16))
-        actionStatusLabel?.frame = CGRect(x: x, y: pad, width: width, height: 16)
+        itemsScroll?.frame = CGRect(x: 16, y: 16, width: width, height: max(44, size.height - 20))
+        actionStatusLabel?.frame = CGRect(x: 16, y: 0, width: width, height: 16)
         if isSearching {
-            searchView?.frame = CGRect(x: x, y: pad + 20, width: width, height: max(44, size.height - pad - contentTopInset - 20))
+            searchView?.frame = CGRect(x: 16, y: 20, width: width, height: max(44, size.height - 32))
         }
         updateItemButtons()
-    }
-
-    private func fadeContent(to opacity: CGFloat, duration: TimeInterval, delay: TimeInterval = 0) {
-        guard let container = contentContainer, let layer = container.layer else { return }
-        let from = layer.presentation()?.opacity ?? Float(container.alphaValue)
-        container.alphaValue = opacity
-        let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = from
-        fade.toValue = Float(opacity)
-        fade.duration = duration
-        fade.beginTime = CACurrentMediaTime() + delay
-        fade.fillMode = .backwards
-        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
-        layer.add(fade, forKey: "contentFade")
     }
 
     private func installMonitors() {
@@ -472,6 +448,7 @@ final class ShelfPanelController: NSObject, NSWindowDelegate {
         hoverCloseTask = nil
         openedByHover = false
         expandedHoverFrame = nil
+        hoverBridge = nil
         contextMenuActive = false
         transitionID = UUID()
         let closingTransition = transitionID
@@ -481,15 +458,13 @@ final class ShelfPanelController: NSObject, NSWindowDelegate {
         dismissArmed = false
         dismissGeneration += 1
         let settings = hoverSettings?() ?? .defaults
-        let duration = animated ? min(0.18, ShelfAnimationPolicy.duration(settings: settings,
+        let duration = animated ? min(0.15, ShelfAnimationPolicy.duration(settings: settings,
             reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)) : 0
         if duration > 0, let window = panel, window.isVisible,
-           let background = window.contentView as? ShelfHoverEffectView {
-            // While retracting, let the pointer reach the notch trigger underneath: re-hover reverses the close.
+           let background = window.contentView as? ShelfBubbleView {
+            // While closing, let the pointer reach the notch trigger underneath: re-hover reverses the close.
             window.ignoresMouseEvents = true
-            // Content leaves first, then the silhouette retracts into the camera housing.
-            fadeContent(to: 0, duration: duration * 0.5)
-            background.morph(to: 0, duration: duration) { [weak self] in
+            background.animate(shown: false, duration: duration) { [weak self] in
                 guard let self, self.transitionID == closingTransition else { return }
                 self.panel?.orderOut(nil)
                 self.state.finishClosing()
@@ -603,103 +578,154 @@ private final class ShelfHoverView: NSView {
     }
 }
 
-/// Black silhouette masked by `NotchMorphShape`. The window keeps its final size; only the mask
-/// path is animated, which Core Animation renders on the render server without relayout per frame.
+/// The shelf: a rounded bubble of system glass with a soft shadow, inside a transparent window that
+/// keeps its final size. Showing and hiding animate only the bubble layer's opacity and transform
+/// (scale from the top centre plus a short drop), on the render server, reversing from what is on screen.
 @MainActor
-final class ShelfHoverEffectView: NSView {
-    var neckWidth: CGFloat = 180 { didSet { updateShape() } }
-    var neckHeight: CGFloat = 24 { didSet { updateShape() } }
-    var bodyWidth: CGFloat = 180 { didSet { updateShape() } }
-    var bodyHeight: CGFloat = 80 { didSet { updateShape() } }
-    /// 0 — closed into the camera housing, 1 — open. Model value; the presentation may lag during animation.
-    private(set) var progress: CGFloat = 1
+final class ShelfBubbleView: NSView {
+    static let cornerRadius: CGFloat = 16
+    private static let hiddenScale: CGFloat = 0.92
+    private static let hiddenDrop: CGFloat = 6
+    private static let animationKey = "bubbleTransition"
+
+    /// Content hosted inside the glass; it moves and scales with the bubble.
+    let content = NSView()
+    var onEnter: (() -> Void)?
+    var onExit: (() -> Void)?
+    /// The bubble in this view's coordinates.
+    var bubbleRect: CGRect = .zero { didSet { layoutBubble() } }
+
+    private let bubble = NSView()
+    private let glass = NSVisualEffectView()
+    private var shown = true
     private var pointerInside = false
-    private static let morphKey = "notchMorph"
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.clear.cgColor
+        bubble.wantsLayer = true
+        bubble.layer?.masksToBounds = false
+        bubble.layer?.shadowColor = NSColor.black.cgColor
+        bubble.layer?.shadowOpacity = 0.25
+        bubble.layer?.shadowRadius = 18
+        bubble.layer?.shadowOffset = CGSize(width: 0, height: -4)
+        glass.material = .popover
+        glass.blendingMode = .behindWindow
+        glass.state = .active
+        glass.wantsLayer = true
+        glass.layer?.cornerRadius = Self.cornerRadius
+        glass.layer?.cornerCurve = .continuous
+        glass.layer?.masksToBounds = true
+        addSubview(bubble)
+        bubble.addSubview(glass)
+        glass.addSubview(content)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
 
     func containsShelfPoint(_ point: NSPoint) -> Bool {
-        (layer?.mask as? CAShapeLayer)?.path?.contains(point) == true
+        shown && CGPath(roundedRect: bubbleRect, cornerWidth: Self.cornerRadius, cornerHeight: Self.cornerRadius,
+                        transform: nil).contains(point)
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        let local = convert(point, from: superview)
-        guard containsShelfPoint(local) else { return nil }
+        guard containsShelfPoint(convert(point, from: superview)) else { return nil }
         return super.hitTest(point)
     }
 
-    override func setFrameSize(_ newSize: NSSize) {
-        super.setFrameSize(newSize)
-        updateShape()
-    }
-
-    private func shapeMask() -> CAShapeLayer? {
-        guard let layer else { return nil }
-        if let mask = layer.mask as? CAShapeLayer { return mask }
-        let mask = CAShapeLayer()
-        layer.mask = mask
-        return mask
-    }
-
-    private func targetPath() -> CGPath {
-        NotchMorphShape.path(centerX: bounds.midX, top: bounds.maxY, neckWidth: neckWidth, neckHeight: neckHeight,
-                             bodyWidth: bodyWidth, bodyHeight: bodyHeight, progress: progress)
-    }
-
-    private func updateShape() {
-        guard let mask = shapeMask() else { return }
+    private func layoutBubble() {
+        bubble.frame = bubbleRect
+        glass.frame = bubble.bounds
+        content.frame = glass.bounds
+        bubble.layer?.shadowPath = CGPath(roundedRect: bubble.bounds, cornerWidth: Self.cornerRadius,
+                                          cornerHeight: Self.cornerRadius, transform: nil)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        mask.removeAnimation(forKey: Self.morphKey)
-        mask.frame = bounds
-        mask.path = targetPath()
+        bubble.layer?.transform = targetTransform(shown: shown)
+        CATransaction.commit()
+        updateTrackingAreas()
+    }
+
+    /// Scale about the bubble's top centre plus a short drop, whatever anchor point AppKit gave the layer.
+    private func targetTransform(shown: Bool) -> CATransform3D {
+        guard !shown, let layer = bubble.layer else { return CATransform3DIdentity }
+        let s = Self.hiddenScale
+        let pivot = CGPoint(x: layer.bounds.width * (0.5 - layer.anchorPoint.x),
+                            y: layer.bounds.height * (1 - layer.anchorPoint.y))
+        var transform = CATransform3DMakeScale(s, s, 1)
+        transform.m41 = pivot.x * (1 - s)
+        transform.m42 = pivot.y * (1 - s) + Self.hiddenDrop
+        return transform
+    }
+
+    /// Jumps to the shown or hidden state without animation (before the first frame is displayed).
+    func setShown(_ value: Bool) {
+        shown = value
+        guard let layer = bubble.layer else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.removeAnimation(forKey: Self.animationKey)
+        layer.opacity = value ? 1 : 0
+        layer.transform = targetTransform(shown: value)
         CATransaction.commit()
     }
 
-    /// Jumps to `progress` without animation (used before the first frame is shown).
-    func setProgress(_ value: CGFloat) {
-        progress = min(1, max(0, value))
-        updateShape()
-    }
-
-    /// Morphs from the currently *displayed* shape, so reversing mid-flight never jumps.
-    /// Opening uses a lightly damped spring (as system notch/island transitions do); closing is a short ease.
-    /// `completion` also runs when a newer morph replaces this one: callers must check their own generation.
-    func morph(to value: CGFloat, duration: TimeInterval, completion: (@MainActor () -> Void)? = nil) {
-        guard let mask = shapeMask() else { completion?(); return }
-        let from = mask.presentation()?.path ?? mask.path
-        progress = min(1, max(0, value))
-        let to = targetPath()
+    /// Animates from what is currently *displayed*, so reversing mid-flight never jumps. Showing uses a lightly
+    /// damped spring; hiding is a short ease-in. `completion` also runs when a newer transition replaces this one:
+    /// callers check their own generation.
+    func animate(shown value: Bool, duration: TimeInterval, completion: (@MainActor () -> Void)? = nil) {
+        guard let layer = bubble.layer, duration > 0 else { setShown(value); completion?(); return }
+        let presentation = layer.presentation()
+        let fromOpacity = presentation?.opacity ?? layer.opacity
+        let fromTransform = presentation?.transform ?? layer.transform
+        shown = value
+        let toTransform = targetTransform(shown: value)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if let completion {
             CATransaction.setCompletionBlock { MainActor.assumeIsolated { completion() } }
         }
-        mask.removeAnimation(forKey: Self.morphKey)
-        mask.path = to
-        if duration > 0, let from {
-            let animation: CABasicAnimation
-            if progress > 0 {
-                let spring = CASpringAnimation(perceptualDuration: duration, bounce: 0.12)
-                spring.duration = spring.settlingDuration
-                animation = spring
-            } else {
-                animation = CABasicAnimation()
-                animation.duration = duration
-                animation.timingFunction = CAMediaTimingFunction(controlPoints: 0.4, 0, 0.6, 1)
-            }
-            animation.keyPath = "path"
-            animation.fromValue = from
-            animation.toValue = to
-            mask.add(animation, forKey: Self.morphKey)
+        layer.removeAnimation(forKey: Self.animationKey)
+        layer.opacity = value ? 1 : 0
+        layer.transform = toTransform
+        let opacity = CABasicAnimation(keyPath: "opacity")
+        opacity.fromValue = fromOpacity
+        opacity.toValue = layer.opacity
+        let transform: CABasicAnimation
+        if value {
+            let spring = CASpringAnimation(perceptualDuration: duration, bounce: 0.1)
+            transform = spring
+            opacity.duration = duration
+            opacity.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        } else {
+            transform = CABasicAnimation()
+            transform.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            opacity.timingFunction = CAMediaTimingFunction(name: .easeIn)
         }
+        transform.keyPath = "transform"
+        transform.fromValue = NSValue(caTransform3D: fromTransform)
+        transform.toValue = NSValue(caTransform3D: toTransform)
+        let group = CAAnimationGroup()
+        group.animations = [opacity, transform]
+        if let spring = transform as? CASpringAnimation {
+            spring.duration = spring.settlingDuration
+            group.duration = max(spring.duration, duration)
+        } else {
+            transform.duration = duration
+            opacity.duration = duration
+            group.duration = duration
+        }
+        layer.add(group, forKey: Self.animationKey)
         CATransaction.commit()
     }
 
-    var onEnter: (() -> Void)?
-    var onExit: (() -> Void)?
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         trackingAreas.forEach { removeTrackingArea($0) }
-        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect], owner: self))
+        addTrackingArea(NSTrackingArea(rect: bubbleRect, options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways],
+                                       owner: self))
     }
     private func updatePointer(with event: NSEvent) {
         let inside = containsShelfPoint(convert(event.locationInWindow, from: nil))
