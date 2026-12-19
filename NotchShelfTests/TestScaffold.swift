@@ -631,7 +631,8 @@ final class BubbleMenuBarBoundaryTests: XCTestCase {
 
 @MainActor
 final class ResourceStatusIconTests: XCTestCase {
-    private func fixture(includeStatusIcon: Bool, owner: String = "ru.keepcoder.Telegram", resourcePath: String = "StatusIcon.png") throws -> URL {
+    private func fixture(includeStatusIcon: Bool, owner: String = "ru.keepcoder.Telegram", resourcePath: String = "StatusIcon.png",
+                         color: NSColor = .black, edge: NSColor? = nil) throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("app")
         let resources = url.appendingPathComponent("Contents/Resources")
         try FileManager.default.createDirectory(at: resources, withIntermediateDirectories: true)
@@ -640,7 +641,8 @@ final class ResourceStatusIconTests: XCTestCase {
         let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 16, pixelsHigh: 16,
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
         if let bytes = bitmap.bitmapData { memset(bytes, 0, bitmap.bytesPerRow * bitmap.pixelsHigh) }
-        bitmap.setColor(.black, atX: 8, y: 8)
+        bitmap.setColor(color, atX: 8, y: 8)
+        bitmap.setColor(edge ?? color.withAlphaComponent(0.5), atX: 9, y: 8)
         let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
         try png.write(to: resources.appendingPathComponent("AppIcon.png"))
         if includeStatusIcon {
@@ -657,6 +659,24 @@ final class ResourceStatusIconTests: XCTestCase {
         let image = try XCTUnwrap(MenuBarResourceIconProvider().image(bundleID: "ru.keepcoder.Telegram", bundleURL: url))
         XCTAssertEqual(image.size, NSSize(width: 16, height: 16))
         XCTAssertTrue(image.isTemplate)
+    }
+
+    /// Vorssaint ships a near-black glyph with a slight blue tint: drawn as is, it vanishes on dark glass.
+    func testNearBlackTintedStatusResourceIsTemplate() throws {
+        let tinted = NSColor(deviceRed: 0.0, green: 0.04, blue: 0.1, alpha: 1)
+        // Its antialiased rim is lighter but nearly transparent.
+        let rim = NSColor(deviceRed: 0.3, green: 0.36, blue: 0.48, alpha: 0.2)
+        let url = try fixture(includeStatusIcon: true, color: tinted, edge: rim)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let image = try XCTUnwrap(MenuBarResourceIconProvider().image(bundleID: "ru.keepcoder.Telegram", bundleURL: url))
+        XCTAssertTrue(image.isTemplate)
+    }
+
+    func testColouredStatusResourceKeepsItsColours() throws {
+        let url = try fixture(includeStatusIcon: true, color: NSColor(deviceRed: 0.9, green: 0.2, blue: 0.1, alpha: 1))
+        defer { try? FileManager.default.removeItem(at: url) }
+        let image = try XCTUnwrap(MenuBarResourceIconProvider().image(bundleID: "ru.keepcoder.Telegram", bundleURL: url))
+        XCTAssertFalse(image.isTemplate)
     }
 
     func testMissingStatusResourceDoesNotFallBackToDockIcon() throws {
