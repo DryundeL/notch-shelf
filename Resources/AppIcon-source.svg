@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="#2F6BFF"/>
+  <path fill="#0B1020" d="M321 100Q347 100 347 126V160Q347 212 399 212H625Q677 212 677 160V126Q677 100 703 100Z"/>
+  <rect x="222" y="430" width="580" height="220" rx="110" fill="#FFFFFF"/>
+  <g id="dots" fill="#2F6BFF"><circle cx="372" cy="540" r="40"/><circle cx="512" cy="540" r="40"/><circle cx="652" cy="540" r="40"/></g>
+</svg>

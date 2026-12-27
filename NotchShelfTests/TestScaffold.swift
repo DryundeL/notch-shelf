@@ -510,6 +510,24 @@ final class ShelfContextMenuTests: XCTestCase {
 
 @MainActor
 final class StatusMenuTests: XCTestCase {
+    func testMenuBarIconIsATemplateWithASeparateNotchAndShelf() throws {
+        let icon = StatusItemController.menuBarIcon()
+        XCTAssertTrue(icon.isTemplate)
+        XCTAssertEqual(icon.size, NSSize(width: 20, height: 18))
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 20, pixelsHigh: 18, bitsPerSample: 8,
+            samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
+        icon.draw(in: NSRect(x: 0, y: 0, width: 20, height: 18))
+        NSGraphicsContext.restoreGraphicsState()
+        func alpha(_ x: Int, _ y: Int) -> CGFloat { bitmap.colorAt(x: x, y: y)?.alphaComponent ?? 0 }
+        XCTAssertEqual(alpha(10, 4), 1, "notch at the top")
+        XCTAssertEqual(alpha(3, 4), 0, "nothing beside the notch")
+        XCTAssertEqual(alpha(10, 7), 0, "a clear gap at 1x")
+        XCTAssertEqual(alpha(10, 8), 0, "a clear gap at 1x")
+        XCTAssertEqual(alpha(4, 12), 1, "the shelf is wider than the notch")
+    }
+
     func testStatusMenuListsApplicationsAndOffersSettingsAndQuitImmediately() {
         let menu = StatusItemController.makeStatusMenu(applicationNames: ["VPN", "Telegram", "VPN"], settingsTarget: nil)
         XCTAssertEqual(menu.items.map(\.title), [L("Приложения в шторке"), "Telegram", "VPN", "", L("Настройки…"), L("Выйти из Notch Shelf")])
