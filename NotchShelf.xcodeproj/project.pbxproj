@@ -210,6 +210,7 @@
 		"7E79BA795ADEA084B9B42B59" = {
 			"isa" = "XCBuildConfiguration";
 			"buildSettings" = {
+				"CODE_SIGN_INJECT_BASE_ENTITLEMENTS" = "NO";
 				"ENABLE_HARDENED_RUNTIME" = "YES";
 				"GENERATE_INFOPLIST_FILE" = "NO";
 				"MARKETING_VERSION" = "0.1.0";
