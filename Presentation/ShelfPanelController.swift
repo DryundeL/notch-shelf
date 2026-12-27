@@ -137,28 +137,26 @@ final class ShelfPanelController: NSObject, NSWindowDelegate {
     private var activateItem: ((UUID, ShelfItemClick) -> Void)?
     private weak var itemsDocument: NSView?
     private weak var itemsScroll: NSScrollView?
+    /// One button per item, in order. Rebuilt only when the list changes; opening just lays them out.
+    private(set) var itemButtons: [ShelfItemButton] = []
+    var isPanelPrepared: Bool { panel != nil }
 
     func setItems(_ candidates: [MenuBarScanner.Candidate], activate: @escaping (UUID, ShelfItemClick) -> Void) {
         contextMenuActive = false
         resourceIcons.invalidate()
         items = candidates
         activateItem = activate
-        updateItemButtons()
+        // Creating the window and looking icons up on disk takes several frames: do it now, not under the pointer.
+        if panel == nil && !items.isEmpty { panel = makePanel() } else { rebuildItemButtons() }
         rebuildHoverWindows()
     }
 
-    private func updateItemButtons() {
-        itemsScroll?.isHidden = items.isEmpty || isSearching
+    private func rebuildItemButtons() {
+        itemButtons.forEach { $0.removeFromSuperview() }
+        itemButtons = []
         guard let document = itemsDocument else { return }
-        document.subviews.forEach { $0.removeFromSuperview() }
-        let width = max(44, itemsScroll?.contentSize.width ?? 388)
-        let frames = BubbleIconGrid.frames(itemCount: items.count, width: width)
-        let height = max(44, (frames.map(\.maxY).max() ?? 42) + 2)
-        document.setFrameSize(NSSize(width: width, height: height))
         for (index, item) in items.enumerated() {
             let button = ShelfItemButton(title: "", target: self, action: #selector(activateShelfItem(_:)))
-            guard frames.indices.contains(index) else { continue }
-            button.frame = frames[index]
             button.tag = index
             let application = NSRunningApplication(processIdentifier: item.pid)
             button.title = String((application?.localizedName ?? item.bundleID).prefix(4))
@@ -178,7 +176,19 @@ final class ShelfPanelController: NSObject, NSWindowDelegate {
             button.toolTip = item.label
             button.setAccessibilityLabel(item.label)
             document.addSubview(button)
+            itemButtons.append(button)
         }
+        layoutItemButtons()
+    }
+
+    private func layoutItemButtons() {
+        itemsScroll?.isHidden = items.isEmpty || isSearching
+        guard let document = itemsDocument else { return }
+        let width = max(44, itemsScroll?.contentSize.width ?? 388)
+        let frames = BubbleIconGrid.frames(itemCount: items.count, width: width)
+        let height = max(44, (frames.map(\.maxY).max() ?? 42) + 2)
+        document.setFrameSize(NSSize(width: width, height: height))
+        for (button, frame) in zip(itemButtons, frames) { button.frame = frame }
         let visibleHeight = itemsScroll?.contentSize.height ?? height
         document.scroll(NSPoint(x: 0, y: max(0, height - visibleHeight)))
     }
@@ -208,7 +218,7 @@ final class ShelfPanelController: NSObject, NSWindowDelegate {
         }
         defer { contextMenuActive = false; scheduleHoverClose() }
         guard panel?.isVisible == true, let index = items.firstIndex(where: { $0.id == id }),
-              let button = itemsDocument?.subviews.compactMap({ $0 as? NSButton }).first(where: { $0.tag == index }) else { return }
+              let button = itemButtons.first(where: { $0.tag == index }) else { return }
         contextAction = perform
         showActionStatus("")
         defer { contextAction = nil }
@@ -327,6 +337,13 @@ final class ShelfPanelController: NSObject, NSWindowDelegate {
             if !continuing { background.setShown(duration <= 0) }
         }
         layoutPanelContent(bubbleSize: layout.body.size)
+        let feedbackDuration = ShelfAnimationPolicy.feedbackDuration(settings: settings,
+            reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        for button in itemButtons {
+            button.feedbackDuration = feedbackDuration
+            // A shelf closed under the pointer never got `mouseExited`; a reversed close keeps its highlight.
+            if !continuing { button.resetFeedback() }
+        }
         if hover { window.orderFrontRegardless() } else { window.makeKeyAndOrderFront(nil) }
         if !hover { NSApplication.shared.activate(ignoringOtherApps: true) }
         if isSearching, let searchView { window.makeFirstResponder(searchView.initialFirstResponder) }
@@ -388,11 +405,12 @@ final class ShelfPanelController: NSObject, NSWindowDelegate {
         status.lineBreakMode = .byTruncatingTail
         container.addSubview(status)
         actionStatusLabel = status
+        rebuildItemButtons()
         return window
     }
 
     /// Lays content out in the bubble's own coordinates (the content view moves and scales with the bubble).
-    private func layoutPanelContent(bubbleSize size: CGSize) {
+    func layoutPanelContent(bubbleSize size: CGSize) {
         let width = max(44, size.width - 32)
         contentContainer?.frame = CGRect(origin: .zero, size: size)
         itemsScroll?.frame = CGRect(x: 16, y: 16, width: width, height: max(44, size.height - 20))
@@ -400,7 +418,7 @@ final class ShelfPanelController: NSObject, NSWindowDelegate {
         if isSearching {
             searchView?.frame = CGRect(x: 16, y: 20, width: width, height: max(44, size.height - 32))
         }
-        updateItemButtons()
+        layoutItemButtons()
     }
 
     private func installMonitors() {
@@ -514,6 +532,7 @@ final class ShelfPanelController: NSObject, NSWindowDelegate {
         workspaceNotifications.removeObserver(self)
         panel?.delegate = nil
         panel = nil
+        itemButtons = []
     }
 }
 
@@ -588,7 +607,7 @@ private final class ShelfHoverView: NSView {
 
 /// The shelf: a rounded bubble of native glass (Liquid Glass, `NSGlassEffectView`, on macOS 26+; the
 /// `.popover` vibrancy material with a soft shadow before that), inside a transparent window that
-/// keeps its final size. Showing and hiding animate the window's alpha and the bubble layer's transform
+/// keeps its final size. Showing and hiding animate the window's alpha and the transform of `motionLayer`
 /// (scale from the top centre plus a short drop), on the render server, reversing from what is on screen.
 @MainActor
 final class ShelfBubbleView: NSView {
@@ -605,14 +624,17 @@ final class ShelfBubbleView: NSView {
     var bubbleRect: CGRect = .zero { didSet { layoutBubble() } }
 
     private let bubble = NSView()
-    /// macOS 26+: Liquid Glass fills this view (the window is exactly the bubble and only fades), with `content`
-    /// as a sibling above it, so the glass alone can be made more transparent (`glassOpacity`).
+    /// macOS 26+: Liquid Glass fills this view (the window is exactly the bubble and the glass only fades), with
+    /// `content` as a sibling above it, so the glass alone can be made more transparent (`glassOpacity`).
     let usesWindowGlass: Bool
     /// The Liquid Glass background on macOS 26+.
     let liquidGlass: NSView?
     var glassOpacity: CGFloat = 1 { didSet { liquidGlass?.alphaValue = glassOpacity } }
     /// Before macOS 26: the `.popover` material inside this view, hosting `content`.
     private let fallbackGlass: NSVisualEffectView?
+    /// What moves on show and hide: the whole bubble in the fallback material, only the content above Liquid
+    /// Glass, because a transform on the glass or its ancestors makes it render offscreen, flat and opaque.
+    var motionLayer: CALayer? { usesWindowGlass ? content.layer : bubble.layer }
     private var shown = true
     private var pointerInside = false
 
@@ -634,6 +656,7 @@ final class ShelfBubbleView: NSView {
             bubble.addSubview(fallbackGlass)
         } else {
             if let liquidGlass { addSubview(liquidGlass) }
+            content.wantsLayer = true
             addSubview(content)
         }
     }
@@ -673,33 +696,28 @@ final class ShelfBubbleView: NSView {
     }
 
     private func layoutBubble() {
-        guard let fallbackGlass else {
+        if let fallbackGlass {
+            bubble.frame = bubbleRect
+            fallbackGlass.frame = bubble.bounds
+            content.frame = fallbackGlass.bounds
+            bubble.layer?.shadowPath = CGPath(roundedRect: bubble.bounds, cornerWidth: Self.cornerRadius,
+                                              cornerHeight: Self.cornerRadius, transform: nil)
+        } else {
             liquidGlass?.frame = bubbleRect
             content.frame = bubbleRect
-            updateTrackingAreas()
-            return
         }
-        bubble.frame = bubbleRect
-        fallbackGlass.frame = bubble.bounds
-        content.frame = fallbackGlass.bounds
-        bubble.layer?.shadowPath = CGPath(roundedRect: bubble.bounds, cornerWidth: Self.cornerRadius,
-                                          cornerHeight: Self.cornerRadius, transform: nil)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        bubble.layer?.transform = targetTransform(shown: shown)
+        motionLayer?.transform = targetTransform(shown: shown)
         CATransaction.commit()
         updateTrackingAreas()
     }
 
-    /// Scale about the bubble's top centre plus a short drop, whatever anchor point AppKit gave the layer.
+    /// Scale about the bubble's top centre plus a short drop.
     private func targetTransform(shown: Bool) -> CATransform3D {
-        guard !shown, let layer = bubble.layer else { return CATransform3DIdentity }
-        let s = Self.hiddenScale
-        let pivot = CGPoint(x: layer.bounds.width * (0.5 - layer.anchorPoint.x),
-                            y: layer.bounds.height * (1 - layer.anchorPoint.y))
-        var transform = CATransform3DMakeScale(s, s, 1)
-        transform.m41 = pivot.x * (1 - s)
-        transform.m42 = pivot.y * (1 - s) + Self.hiddenDrop
+        guard !shown, let layer = motionLayer else { return CATransform3DIdentity }
+        var transform = layer.scaleTransform(Self.hiddenScale, about: CGPoint(x: 0.5, y: 1))
+        transform.m42 += Self.hiddenDrop
         return transform
     }
 
@@ -707,7 +725,7 @@ final class ShelfBubbleView: NSView {
     func setShown(_ value: Bool) {
         shown = value
         window?.alphaValue = value ? 1 : 0
-        guard fallbackGlass != nil, let layer = bubble.layer else { return }
+        guard let layer = motionLayer else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         layer.removeAnimation(forKey: Self.animationKey)
@@ -720,55 +738,39 @@ final class ShelfBubbleView: NSView {
     /// callers check their own generation.
     func animate(shown value: Bool, duration: TimeInterval, completion: (@MainActor () -> Void)? = nil) {
         guard duration > 0 else { setShown(value); completion?(); return }
-        guard fallbackGlass != nil, let layer = bubble.layer else {
-            // Window glass: the whole window fades; animator alpha reverses from its current value.
-            shown = value
-            NSAnimationContext.runAnimationGroup({ context in
-                context.duration = duration
-                context.timingFunction = CAMediaTimingFunction(name: value ? .easeOut : .easeIn)
-                window?.animator().alphaValue = value ? 1 : 0
-            }, completionHandler: { MainActor.assumeIsolated { completion?() } })
-            return
-        }
-        let presentation = layer.presentation()
-        let fromTransform = presentation?.transform ?? layer.transform
         shown = value
-        let toTransform = targetTransform(shown: value)
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        if let completion {
-            CATransaction.setCompletionBlock { MainActor.assumeIsolated { completion() } }
-        }
-        layer.removeAnimation(forKey: Self.animationKey)
-        layer.transform = toTransform
-        let transform: CABasicAnimation
-        if value {
-            transform = CASpringAnimation(perceptualDuration: duration, bounce: 0.1)
-        } else {
-            transform = CABasicAnimation()
-            transform.timingFunction = CAMediaTimingFunction(name: .easeIn)
-        }
-        transform.keyPath = "transform"
-        transform.fromValue = NSValue(caTransform3D: fromTransform)
-        transform.toValue = NSValue(caTransform3D: toTransform)
-        let group = CAAnimationGroup()
-        group.animations = [transform]
-        if let spring = transform as? CASpringAnimation {
-            spring.duration = spring.settlingDuration
-            group.duration = max(spring.duration, duration)
-        } else {
-            transform.duration = duration
-            group.duration = duration
-        }
-        layer.add(group, forKey: Self.animationKey)
-        CATransaction.commit()
+        if let layer = motionLayer { move(layer, shown: value, duration: duration) }
         // Fade the whole window, not a layer above the glass: group opacity on an ancestor makes Liquid Glass
-        // render offscreen, flat and opaque. Window alpha is applied by the compositor after the glass.
-        NSAnimationContext.runAnimationGroup { context in
+        // render offscreen, flat and opaque. Window alpha is applied by the compositor after the glass, and
+        // its animator reverses from the current value.
+        NSAnimationContext.runAnimationGroup({ context in
             context.duration = duration
             context.timingFunction = CAMediaTimingFunction(name: value ? .easeOut : .easeIn)
             window?.animator().alphaValue = value ? 1 : 0
+        }, completionHandler: { MainActor.assumeIsolated { completion?() } })
+    }
+
+    private func move(_ layer: CALayer, shown value: Bool, duration: TimeInterval) {
+        let from = layer.presentation()?.transform ?? layer.transform
+        let to = targetTransform(shown: value)
+        let animation: CABasicAnimation
+        if value {
+            let spring = CASpringAnimation(perceptualDuration: duration, bounce: 0.1)
+            spring.duration = max(spring.settlingDuration, duration)
+            animation = spring
+        } else {
+            animation = CABasicAnimation()
+            animation.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            animation.duration = duration
         }
+        animation.keyPath = "transform"
+        animation.fromValue = NSValue(caTransform3D: from)
+        animation.toValue = NSValue(caTransform3D: to)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.transform = to
+        layer.add(animation, forKey: Self.animationKey)
+        CATransaction.commit()
     }
 
     override func updateTrackingAreas() {
@@ -792,8 +794,98 @@ final class ShelfBubbleView: NSView {
 }
 
 
+private extension CALayer {
+    /// Scale about `unit` (0...1, bottom-left origin), whatever anchor point AppKit gave the layer.
+    func scaleTransform(_ scale: CGFloat, about unit: CGPoint) -> CATransform3D {
+        var transform = CATransform3DMakeScale(scale, scale, 1)
+        transform.m41 = bounds.width * (unit.x - anchorPoint.x) * (1 - scale)
+        transform.m42 = bounds.height * (unit.y - anchorPoint.y) * (1 - scale)
+        return transform
+    }
+}
+
+/// An icon in the shelf: a soft fill under the pointer and a slight squeeze while pressed.
 @MainActor
 final class ShelfItemButton: NSButton {
+    private static let fillAlpha: CGFloat = 0.12
+    private static let pressedScale: CGFloat = 0.9
+    /// 0 = no movement and an instant fill (animations off or Reduce Motion).
+    var feedbackDuration: TimeInterval = 0
+    var isHovered = false { didSet { if isHovered != oldValue { updateFill() } } }
+    var isPressed = false { didSet { if isPressed != oldValue { updateScale() } } }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 10
+        layer?.cornerCurve = .continuous
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
+
+    /// Back to rest without animation.
+    func resetFeedback() {
+        let duration = feedbackDuration
+        feedbackDuration = 0
+        isHovered = false
+        isPressed = false
+        feedbackDuration = duration
+        layer?.removeAllAnimations()
+    }
+
+    private func updateFill() {
+        var fill = NSColor.clear.cgColor
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            fill = NSColor.labelColor.withAlphaComponent(self.isHovered ? Self.fillAlpha : 0).cgColor
+        }
+        animate(\.backgroundColor, "backgroundColor", to: fill)
+    }
+
+    private func updateScale() {
+        guard let layer else { return }
+        let scaled = isPressed && feedbackDuration > 0
+        animate(\.transform, "transform", to: scaled ? layer.scaleTransform(Self.pressedScale, about: CGPoint(x: 0.5, y: 0.5))
+                                                     : CATransform3DIdentity)
+    }
+
+    /// Animates from what is on screen, so a quick exit or release never jumps.
+    private func animate<Value>(_ path: ReferenceWritableKeyPath<CALayer, Value>, _ key: String, to value: Value) {
+        guard let layer else { return }
+        let from = (layer.presentation() ?? layer).value(forKey: key)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer[keyPath: path] = value
+        if feedbackDuration > 0 {
+            let animation = CABasicAnimation(keyPath: key)
+            animation.fromValue = from
+            animation.duration = feedbackDuration
+            animation.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            layer.add(animation, forKey: key)
+        }
+        CATransaction.commit()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.filter { $0.owner === self }.forEach { removeTrackingArea($0) }
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
+    }
+    override func mouseEntered(with event: NSEvent) { isHovered = true }
+    override func mouseExited(with event: NSEvent) { isHovered = false }
+
+    // `super` tracks the mouse until it is released.
+    override func mouseDown(with event: NSEvent) {
+        isPressed = true
+        super.mouseDown(with: event)
+        isPressed = false
+    }
+    override func rightMouseDown(with event: NSEvent) {
+        isPressed = true
+        super.rightMouseDown(with: event)
+        isPressed = false
+    }
+
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override var needsPanelToBecomeKey: Bool { false }
 }

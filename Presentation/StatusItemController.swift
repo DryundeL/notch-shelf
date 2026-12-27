@@ -274,17 +274,22 @@ final class StatusItemController: NSObject, NSWindowDelegate, NSMenuDelegate {
         if model.inventoryState == .permissionRequired { showSettings() }
     }
 
-    private static func menuBarIcon() -> NSImage {
-        let image = NSImage(size: NSSize(width: 20, height: 18), flipped: false) { _ in
+    /// The app icon's motif: the notch with the shelf below it. Edges sit on whole points to stay sharp at 1x.
+    static func menuBarIcon() -> NSImage {
+        let image = NSImage(size: NSSize(width: 20, height: 18), flipped: true) { _ in
             NSColor.black.setFill()
-            // Верхний край с центральным вырезом; простая форма читается в 1x.
-            let top = NSBezierPath(roundedRect: NSRect(x: 2, y: 10, width: 16, height: 6), xRadius: 2, yRadius: 2)
-            top.fill()
-            NSGraphicsContext.saveGraphicsState()
-            NSGraphicsContext.current?.compositingOperation = .clear
-            NSBezierPath(roundedRect: NSRect(x: 7, y: 13, width: 6, height: 5), xRadius: 1.5, yRadius: 1.5).fill()
-            NSGraphicsContext.restoreGraphicsState()
-            NSBezierPath(roundedRect: NSRect(x: 1, y: 3, width: 18, height: 4), xRadius: 2, yRadius: 2).fill()
+            let notch = NSBezierPath()
+            notch.move(to: NSPoint(x: 5, y: 3))
+            notch.curve(to: NSPoint(x: 6, y: 4), controlPoint: NSPoint(x: 6, y: 3))
+            notch.line(to: NSPoint(x: 6, y: 5))
+            notch.curve(to: NSPoint(x: 8, y: 7), controlPoint: NSPoint(x: 6, y: 7))
+            notch.line(to: NSPoint(x: 12, y: 7))
+            notch.curve(to: NSPoint(x: 14, y: 5), controlPoint: NSPoint(x: 14, y: 7))
+            notch.line(to: NSPoint(x: 14, y: 4))
+            notch.curve(to: NSPoint(x: 15, y: 3), controlPoint: NSPoint(x: 14, y: 3))
+            notch.close()
+            notch.fill()
+            NSBezierPath(roundedRect: NSRect(x: 2, y: 9, width: 16, height: 6), xRadius: 3, yRadius: 3).fill()
             return true
         }
         image.isTemplate = true
