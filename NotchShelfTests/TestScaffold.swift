@@ -826,6 +826,155 @@ final class ShelfContourHoverTests: XCTestCase {
 }
 
 @MainActor
+final class ShelfReadinessTests: XCTestCase {
+    private final class Displays: DisplayProvider {
+        var snapshots: [DisplaySnapshot] = []
+        func addObserver(_ handler: @escaping ([DisplaySnapshot]) -> Void) -> UUID { UUID() }
+        func removeObserver(_ token: UUID) {}
+        func refresh() {}
+        func stop() {}
+    }
+
+    private func candidates(_ count: Int) -> [MenuBarScanner.Candidate] {
+        (0..<count).map { .init(id: UUID(), pid: -1, bundleID: "org.example.Tool\($0)", label: "Tool \($0)") }
+    }
+
+    private func makeShelf() -> ShelfPanelController {
+        ShelfPanelController(displays: Displays(), applicationNotifications: NotificationCenter(), workspaceNotifications: NotificationCenter())
+    }
+
+    func testButtonsAreReadyBeforeOpeningAndReused() {
+        let shelf = makeShelf()
+        defer { shelf.stop() }
+        shelf.setItems(candidates(3)) { _, _ in }
+        let ready = shelf.itemButtons
+        XCTAssertEqual(ready.map(\.toolTip), ["Tool 0", "Tool 1", "Tool 2"])
+        shelf.layoutPanelContent(bubbleSize: CGSize(width: 164, height: 64))
+        XCTAssertEqual(ready.map(\.frame), BubbleIconGrid.frames(itemCount: 3, width: 132))
+        XCTAssertTrue(zip(ready, shelf.itemButtons).allSatisfy { $0 === $1 }, "opening must not rebuild the buttons")
+        shelf.setItems(candidates(2)) { _, _ in }
+        XCTAssertEqual(shelf.itemButtons.count, 2)
+        XCTAssertFalse(shelf.itemButtons.contains { ready.contains($0) })
+    }
+
+    func testEmptyListCreatesNoButtons() {
+        let shelf = makeShelf()
+        defer { shelf.stop() }
+        shelf.setItems([]) { _, _ in }
+        XCTAssertTrue(shelf.itemButtons.isEmpty)
+        XCTAssertFalse(shelf.isPanelPrepared)
+        shelf.setItems(candidates(1)) { _, _ in }
+        XCTAssertTrue(shelf.isPanelPrepared)
+        shelf.setItems([]) { _, _ in }
+        XCTAssertTrue(shelf.itemButtons.isEmpty)
+    }
+}
+
+@MainActor
+final class ShelfMotionTests: XCTestCase {
+    private func makeView() -> ShelfBubbleView {
+        let view = ShelfBubbleView(frame: CGRect(x: 0, y: 0, width: 200, height: 100))
+        view.bubbleRect = view.bounds
+        return view
+    }
+
+    /// Only the content moves: a transform on Liquid Glass or its ancestors makes it render flat.
+    func testContentMovesWhileGlassStaysStill() throws {
+        let view = makeView()
+        let motion = try XCTUnwrap(view.motionLayer)
+        view.setShown(false)
+        let hidden = motion.transform
+        XCTAssertEqual(hidden.m11, 0.92, accuracy: 0.0001)
+        // The top centre of the content only lifts by 6 pt; everything else shrinks towards it.
+        let anchor = CGPoint(x: motion.bounds.width * (0.5 - motion.anchorPoint.x), y: motion.bounds.height * (1 - motion.anchorPoint.y))
+        XCTAssertEqual(anchor.x * hidden.m11 + hidden.m41, anchor.x, accuracy: 0.0001)
+        XCTAssertEqual(anchor.y * hidden.m22 + hidden.m42, anchor.y + 6, accuracy: 0.0001)
+        if let glass = view.liquidGlass {
+            XCTAssertTrue(CATransform3DIsIdentity(glass.layer?.transform ?? CATransform3DIdentity))
+            XCTAssertTrue(CATransform3DIsIdentity(view.layer?.transform ?? CATransform3DIdentity))
+        }
+        view.setShown(true)
+        XCTAssertTrue(CATransform3DIsIdentity(motion.transform))
+    }
+
+    func testAnimationRunsOnTheMotionLayerAndSettlesShown() throws {
+        let view = makeView()
+        let motion = try XCTUnwrap(view.motionLayer)
+        view.setShown(false)
+        view.animate(shown: true, duration: 0.16)
+        XCTAssertFalse(motion.animationKeys()?.isEmpty ?? true)
+        XCTAssertTrue(CATransform3DIsIdentity(motion.transform))
+        view.setShown(true)
+        XCTAssertTrue(motion.animationKeys()?.isEmpty ?? true)
+    }
+
+    func testZeroDurationShowsWithoutAnimation() throws {
+        let view = makeView()
+        let motion = try XCTUnwrap(view.motionLayer)
+        view.setShown(false)
+        var completed = false
+        view.animate(shown: true, duration: 0) { completed = true }
+        XCTAssertTrue(completed)
+        XCTAssertTrue(motion.animationKeys()?.isEmpty ?? true)
+        XCTAssertTrue(CATransform3DIsIdentity(motion.transform))
+    }
+}
+
+@MainActor
+final class ShelfItemFeedbackTests: XCTestCase {
+    private func makeButton(duration: TimeInterval) -> ShelfItemButton {
+        let button = ShelfItemButton(title: "", target: nil, action: nil)
+        button.frame = CGRect(x: 0, y: 0, width: 40, height: 40)
+        button.feedbackDuration = duration
+        return button
+    }
+
+    func testHoverFillsAndClears() throws {
+        let button = makeButton(duration: 0.12)
+        button.isHovered = true
+        XCTAssertEqual(try XCTUnwrap(button.layer?.backgroundColor).alpha, 0.12, accuracy: 0.03)
+        button.isHovered = false
+        XCTAssertEqual(button.layer?.backgroundColor?.alpha ?? 0, 0)
+    }
+
+    func testPressScalesAboutTheCentre() throws {
+        let button = makeButton(duration: 0.12)
+        button.isPressed = true
+        let layer = try XCTUnwrap(button.layer)
+        XCTAssertEqual(layer.transform.m11, 0.9, accuracy: 0.0001)
+        let centre = layer.bounds.width * (0.5 - layer.anchorPoint.x)
+        XCTAssertEqual(centre * layer.transform.m11 + layer.transform.m41, centre, accuracy: 0.0001)
+        button.isPressed = false
+        XCTAssertTrue(CATransform3DIsIdentity(layer.transform))
+    }
+
+    func testPressDoesNotScaleWithoutAnimations() throws {
+        let button = makeButton(duration: 0)
+        button.isPressed = true
+        XCTAssertTrue(CATransform3DIsIdentity(try XCTUnwrap(button.layer).transform))
+    }
+
+    func testResetClearsHoverAndPress() throws {
+        let button = makeButton(duration: 0.12)
+        button.isHovered = true
+        button.isPressed = true
+        button.resetFeedback()
+        XCTAssertFalse(button.isHovered || button.isPressed)
+        XCTAssertEqual(button.layer?.backgroundColor?.alpha ?? 0, 0)
+        XCTAssertTrue(CATransform3DIsIdentity(try XCTUnwrap(button.layer).transform))
+        XCTAssertTrue(button.layer?.animationKeys()?.isEmpty ?? true)
+    }
+
+    func testFeedbackIsShortAndFollowsTheAnimationPolicy() {
+        var settings = ShelfSettings.defaults
+        XCTAssertEqual(ShelfAnimationPolicy.feedbackDuration(settings: settings, reduceMotion: false), 0.12)
+        settings.animationDurationMs = 50
+        XCTAssertEqual(ShelfAnimationPolicy.feedbackDuration(settings: settings, reduceMotion: false), 0.05)
+        XCTAssertEqual(ShelfAnimationPolicy.feedbackDuration(settings: settings, reduceMotion: true), 0)
+    }
+}
+
+@MainActor
 final class ShelfSleepWakeTests: XCTestCase {
     private final class Displays: DisplayProvider {
         var snapshots: [DisplaySnapshot] = []

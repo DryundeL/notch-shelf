@@ -41,6 +41,11 @@ enum ShelfAnimationPolicy {
         return Double(settings.animationDurationMs) / 1000
     }
 
+    /// Hover and press response of an icon: at most 120 ms, never longer than the shelf's own animation.
+    static func feedbackDuration(settings: ShelfSettings, reduceMotion: Bool) -> Double {
+        min(0.12, duration(settings: settings, reduceMotion: reduceMotion))
+    }
+
     /// Opacity of the bubble's glass for the transparency setting (0...80 %); icons and text stay opaque.
     static func glassOpacity(transparencyPercent: Int) -> CGFloat {
         1 - CGFloat(min(max(transparencyPercent, 0), 80)) / 100
